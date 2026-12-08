@@ -22,3 +22,25 @@ docs/
 
 # Code coverage
 *.lst
+
+# Frontend dependencies and production build
+node_modules/
+dist/
+
+# Local tooling, caches, and logs
+.codex
+.vscode/
+.idea/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# OS metadata
+.DS_Store
+Thumbs.db
