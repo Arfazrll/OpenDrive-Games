@@ -4,6 +4,8 @@ import * as React from "react"
 import * as THREE from "three"
 import { Font } from "three/addons/loaders/FontLoader.js"
 import helvetikerBold from "three/examples/fonts/helvetiker_bold.typeface.json"
+import { createClimate, createAtmosphere } from "./toybox-atmosphere"
+import { createLandscape, crossingWaypoints, driveHeight, nearestRoad, riverBlocksCar, roadTarget, surfaceNormal, waterLevel, WORLD_RX, WORLD_RZ } from "./toybox-landscape"
 
 /**
  * Toybox Drive World
@@ -53,6 +55,9 @@ export type TbBody = {
 }
 export type TbContact = { a: TbBody; b: TbBody | null; p: TbV; n: TbV; depth: number; bounce: number; jn: number; jt: number; jt2: number }
 export type TbWorld = {
+  groundHeight?: (x: number, z: number) => number
+  waterLevel?: (x: number, z: number) => number | undefined
+  grip?: number
   bodies: TbBody[]
   statics: TbBody[]
   car: TbBody | null
@@ -175,17 +180,26 @@ function tbWake(world: TbWorld, b: TbBody) {
   for (const o of world.bodies) if (o.asleep && Math.hypot(o.p[0] - b.p[0], o.p[1] - b.p[1], o.p[2] - b.p[2]) < o.r + b.r + 0.05) tbWake(world, o)
 }
 
-function tbGround(b: TbBody, out: TbContact[]) {
+function tbGround(b: TbBody, out: TbContact[], height: TbWorld["groundHeight"]) {
   for (const c of TB_PTS) {
     const p = tbAdd(b.p, tbRot(b.q, [c[0] * b.h[0], c[1] * b.h[1], c[2] * b.h[2]]))
-    if (p[1] < TB.margin) out.push({ a: b, b: null, p, n: [0, 1, 0], depth: -p[1], bounce: 0, jn: 0, jt: 0, jt2: 0 })
+    const floor = height?.(p[0], p[2]) ?? 0
+    if (p[1] >= floor + TB.margin) continue
+    let n: TbV = [0, 1, 0]
+    if (height) {
+      const dx = height(p[0] - 0.1, p[2]) - height(p[0] + 0.1, p[2])
+      const dz = height(p[0], p[2] - 0.1) - height(p[0], p[2] + 0.1)
+      const len = Math.hypot(dx, 0.2, dz)
+      n = [dx / len, 0.2 / len, dz / len]
+    }
+    out.push({ a: b, b: null, p, n, depth: (floor - p[1]) * n[1], bounce: 0, jn: 0, jt: 0, jt2: 0 })
   }
 }
 
 /** Sample points of A that are inside box B. Normal points out of B, towards A. */
 function tbInto(A: TbBody, B: TbBody, out: TbContact[]) {
-  const d = tbSub(A.p, B.p)
-  if (tbDot(d, d) > (A.r + B.r + TB.margin) ** 2) return
+  const dx = A.p[0] - B.p[0], dy = A.p[1] - B.p[1], dz = A.p[2] - B.p[2]
+  if (dx * dx + dy * dy + dz * dz > (A.r + B.r + TB.margin) ** 2) return
   for (const c of TB_PTS) {
     const p = tbAdd(A.p, tbRot(A.q, [c[0] * A.h[0], c[1] * A.h[1], c[2] * A.h[2]]))
     const l = tbRotInv(B.q, tbSub(p, B.p))
@@ -225,11 +239,11 @@ function tbSolve(world: TbWorld, c: TbContact, h: number) {
   tbApply(world, c, rA, rB, tbMul(c.n, dj))
   // Coulomb friction on two fixed tangents, capped at mu * the normal impulse
   const n = c.n
-  const t1: TbV = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [-n[2], 0, n[0]]
+  const t1: TbV = Math.abs(n[1]) > 0.9 ? [n[1], -n[0], 0] : [-n[2], 0, n[0]]
   const l1 = Math.hypot(t1[0], t1[1], t1[2])
   const T1: TbV = [t1[0] / l1, t1[1] / l1, t1[2] / l1]
   const T2 = tbCross(n, T1)
-  const max = TB.mu * c.jn
+  const max = TB.mu * (B ? 1 : world.grip ?? 1) * c.jn
   for (let k = 0; k < 2; k++) {
     const t = k ? T2 : T1
     vr = rel()
@@ -245,9 +259,21 @@ function tbSolve(world: TbWorld, c: TbContact, h: number) {
 
 function tbSubstep(world: TbWorld, h: number) {
   const { bodies, statics, car } = world
-  for (const b of bodies) if (!b.asleep) b.v[1] -= TB.g * h
+  for (const b of bodies) {
+    if (b.asleep) continue
+    b.v[1] -= TB.g * h
+    const water = world.waterLevel?.(b.p[0], b.p[2])
+    if (water === undefined || b.p[1] - b.r >= water) continue
+    const up = tbRotInv(b.q, [0, 1, 0])
+    const extent = Math.abs(up[0]) * b.h[0] + Math.abs(up[1]) * b.h[1] + Math.abs(up[2]) * b.h[2]
+    const submerged = tbClamp((water - b.p[1] + extent) / (2 * extent))
+    b.v[1] += TB.g * h * submerged * (b.kind === TB_CRATE ? 2.05 : 1.45)
+    const drag = tbDamp(h * submerged, 0.27)
+    b.v = tbAdd(tbMul(b.v, 1 - drag), [0.32 * drag, 0, 0])
+    b.w = tbMul(b.w, 1 - drag)
+  }
   const cs: TbContact[] = []
-  for (const b of bodies) if (!b.asleep) tbGround(b, cs)
+  for (const b of bodies) if (!b.asleep) tbGround(b, cs, world.groundHeight)
   for (let i = 0; i < bodies.length; i++) for (let j = i + 1; j < bodies.length; j++) {
     const A = bodies[i], B = bodies[j]
     if (A.asleep && B.asleep) continue
@@ -322,21 +348,24 @@ export function tbExplode(world: TbWorld, c: TbV, radius: number, power: number,
 }
 
 /** Arcade toy-car model: throttle and turn in -1..1. Integrates the pose. */
-export function tbDrive(car: TbCar, throttle: number, turn: number, dt: number) {
+export function tbDrive(car: TbCar, throttle: number, turn: number, dt: number, grip = 1, grade = 0, rollingResistance = 1) {
   if (throttle !== 0) {
     const braking = car.speed !== 0 && Math.sign(car.speed) !== Math.sign(throttle)
-    car.speed += throttle * (braking ? TB_CAR.brake : TB_CAR.accel) * dt
+    const acceleration = braking ? TB_CAR.brake * grip : TB_CAR.accel * (0.45 + 0.55 * grip)
+    car.speed += throttle * acceleration * dt
   } else {
-    const s = Math.abs(car.speed) - (2.5 + Math.abs(car.speed) * 0.9) * dt
+    const s = Math.abs(car.speed) - (2.5 + Math.abs(car.speed) * 0.9) * rollingResistance * dt
     car.speed = s <= 0 ? 0 : Math.sign(car.speed) * s
   }
+  if (throttle || car.speed || Math.abs(grade) > 0.18 * grip) car.speed -= TB.g * grade / (1 + grade * grade) * dt
   car.speed = tbClamp(car.speed, -TB_CAR.back, TB_CAR.max)
   const goal = (turn * TB_CAR.steer) / (1 + Math.abs(car.speed) * 0.07)
   car.steer += (goal - car.steer) * tbDamp(dt, 0.09)
-  car.yawRate = (car.speed * Math.tan(car.steer)) / TB_CAR.wheelbase
+  car.yawRate = (car.speed * Math.tan(car.steer)) / TB_CAR.wheelbase * grip
   car.yaw += car.yawRate * dt
-  car.x += Math.sin(car.yaw) * car.speed * dt
-  car.z += Math.cos(car.yaw) * car.speed * dt
+  const travel = car.speed * dt / Math.sqrt(1 + grade * grade)
+  car.x += Math.sin(car.yaw) * travel
+  car.z += Math.cos(car.yaw) * travel
 }
 
 /** Pure pursuit towards a point at a cruise speed. Returns [throttle, turn]. */
@@ -359,7 +388,9 @@ export function tbLoopTarget(x: number, z: number): [number, number] {
 export function tbConfine(car: TbCar, props: number[][], rx: number, rz: number) {
   let bump = false
   for (const [x, z, r] of props) {
-    const dx = car.x - x, dz = car.z - z, d = Math.hypot(dx, dz), min = r + TB_CAR.radius
+    const dx = car.x - x, dz = car.z - z, min = r + TB_CAR.radius
+    if (Math.abs(dx) >= min || Math.abs(dz) >= min) continue
+    const d = Math.hypot(dx, dz)
     if (d < min && d > 1e-6) { car.x = x + (dx / d) * min; car.z = z + (dz / d) * min; car.speed *= 0.35; bump = true }
   }
   const k = (car.x / rx) ** 2 + (car.z / rz) ** 2
@@ -432,6 +463,7 @@ const TB_CSS = `
 .tb-root *, .tb-root *::before, .tb-root *::after { box-sizing: border-box; }
 .tb-root:focus-visible::after { content: ""; position: absolute; inset: 0; z-index: 9; pointer-events: none; box-shadow: inset 0 0 0 3px var(--tb-cream); }
 .tb-gl { position: absolute; inset: 0; z-index: 0; }
+.tb-conditions:not(:empty) { position: absolute; z-index: 2; top: var(--tb-g); left: var(--tb-g); padding: 6px 12px; border-radius: 999px; background: rgb(42 18 56 / 78%); color: var(--tb-cream); font-size: 13px; font-weight: 650; pointer-events: none; }
 .tb-canvas { display: block; width: 100%; height: 100%; max-width: none; }
 .tb-foot { position: absolute; z-index: 3; left: var(--tb-g); right: var(--tb-g); bottom: var(--tb-g); pointer-events: none; }
 .tb-hint { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; line-height: 1.3; font-weight: 600; color: var(--tb-cream); opacity: 0.92; text-shadow: 0 1px 8px rgba(90,10,20,0.5); }
@@ -448,6 +480,7 @@ export function ToyboxDriveWorld({
 }: ToyboxDriveWorldProps) {
   const rootRef = React.useRef(null as HTMLDivElement | null)
   const glRef = React.useRef(null as HTMLDivElement | null)
+  const conditionsRef = React.useRef<HTMLSpanElement>(null)
 
   React.useEffect(() => {
     const root = rootRef.current, host = glRef.current
@@ -573,13 +606,12 @@ export function ToyboxDriveWorld({
       for (let i = 0; i <= 4; i++) { c.fillRect(i * 64 - 1, 0, 2, 256); c.fillRect(0, i * 64 - 1, 256, 2) }
     })
     pave.wrapS = pave.wrapT = THREE.RepeatWrapping
-    pave.repeat.set(40, 40)
-    const ground = put(geo(new THREE.PlaneGeometry(160, 160)), keep(new THREE.MeshStandardMaterial({ color: GROUND, map: pave, roughness: 0.95 })) as THREE.Material, 0, 0, 0, scene, false)
+    pave.repeat.set(8, 6.5)
+    const pavers = new THREE.MeshStandardMaterial({ color: GROUND, map: pave, roughness: 0.95 })
+    const ground = put(geo(new THREE.PlaneGeometry(32, 26)), pavers, 0, 0, 0, scene, false)
     ground.rotation.x = -Math.PI / 2
 
-    const water = put(geo(new THREE.PlaneGeometry(160, 50)), mat("#5640b8", false, { roughness: 0.25, metalness: 0.15 }), 0, -0.25, -38, scene, false)
-    water.rotation.x = -Math.PI / 2
-    put(geo(new THREE.BoxGeometry(160, 0.5, 0.8)), mat("#c95a4a"), 0, 0, -13.2, scene, false)
+    put(geo(new THREE.BoxGeometry(32, 0.5, 0.8)), mat("#c95a4a"), 0, 0, -13.2, scene, false)
 
     // grass: a dark under-blob with instanced tufts on it
     const blade = new THREE.ConeGeometry(0.06, 0.55, 3)
@@ -658,7 +690,9 @@ export function ToyboxDriveWorld({
 
     /* ---------- props: trees, lanterns, benches, stairs ---------- */
     const carProps: number[][] = []
-    const statics: TbBody[] = []
+    const landscape = createLandscape(scene, tbRng(81), carProps)
+    for (const mesh of landscape.instances) keep(mesh)
+    const statics = landscape.colliders.map(({ center, half }) => tbBox(center, half, 0, TB_PROP))
     const tree = (x: number, z: number, s: number, hue: string[]) => {
       const g = new THREE.Group()
       put(geo(new THREE.CylinderGeometry(0.15 * s, 0.24 * s, 1.7 * s, 6)), mat("#5b2d1f", true), 0, 0.85 * s, 0, g)
@@ -731,6 +765,11 @@ export function ToyboxDriveWorld({
     for (const sx of [-11.35, -7.65]) put(chunk(0.34, 1.25, 3.1, 0.06), stoneDark, sx, 0.62, -11.3)
     for (let i = 0; i < 4; i++) put(chunk(3.4, 0.26, 0.9, 0.05), i % 2 ? stoneDark : stone, 6.5, 0.13 + i * 0.26, -10.6 - i * 0.62)
     for (const sx of [4.65, 8.35]) put(chunk(0.34, 1.25, 3.1, 0.06), stoneDark, sx, 0.62, -11.5)
+    // The old shoreline and stairs now lie inside the drivable map.
+    for (let x = -16; x <= 16; x += 0.5) carProps.push([x, -13.2, 0.4])
+    for (const x of [-9.5, 6.5]) {
+      for (let dx = -1.7; dx <= 1.8; dx += 0.5) carProps.push([x + dx, -10.4, 0.43])
+    }
 
     const bodies: TbBody[] = []
     const linked: { body: TbBody; mesh: THREE.Object3D }[] = []
@@ -840,6 +879,14 @@ export function ToyboxDriveWorld({
     const car: TbCar = { x: 0, z: TB_LOOP.cz + TB_LOOP.rz, yaw: Math.PI / 2, speed: 0, steer: 0, yawRate: 0 }
     const carPhys = tbBox([car.x, 0.46, car.z], [0.6, 0.38, 1.0], 0, TB_CAR_KIND)
     const world = tbWorld(bodies, statics, carPhys)
+    world.groundHeight = driveHeight
+    world.waterLevel = waterLevel
+    const climate = createClimate()
+    const applyAtmosphere = createAtmosphere(scene, {
+      sun, hemisphere: hemi, sunDirection: SUN_DIR, lanterns: lanternLights,
+      car: carRoot, pavers, asphalt: landscape.asphalt, grass: landscape.grass,
+    }, tbRng(319))
+    const normal = new THREE.Vector3(), planeNormal = new THREE.Vector3(0, 0, 1)
 
     /* ---------- tap target marker ---------- */
     const markerMat = keep(new THREE.MeshBasicMaterial({ color: CREAM, transparent: true, opacity: 0, depthWrite: false })) as THREE.MeshBasicMaterial
@@ -907,12 +954,12 @@ export function ToyboxDriveWorld({
     let boomSeed = 1
     const boom = (at: TbV, power: number) => {
       const r = tbRng(boomSeed++)
-      const c = new THREE.Vector3(at[0], 0, at[2])
+      const c = new THREE.Vector3(at[0], driveHeight(at[0], at[2]), at[2])
       const fireMat = fireMaterial(0), smokeMat = fireMaterial(1.25)
       fireMat.uniforms.uC.value.copy(c)
       smokeMat.uniforms.uC.value.copy(c)
       const fire = new THREE.Group()
-      fire.position.set(c.x, 1.05, c.z)
+      fire.position.set(c.x, c.y + 1.05, c.z)
       scene.add(fire)
       const lobes: Boom["lobes"] = []
       for (let i = 0; i < 10; i++) {
@@ -935,8 +982,9 @@ export function ToyboxDriveWorld({
       }
       const scorchMat = keep(new THREE.MeshBasicMaterial({ map: scorchTex, transparent: true, depthWrite: false, opacity: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })) as THREE.MeshBasicMaterial
       const scorch = new THREE.Mesh(scorchGeo, scorchMat)
-      scorch.rotation.set(-Math.PI / 2, 0, r() * Math.PI * 2)
-      scorch.position.set(c.x, 0.02 + booms.length * 0.001, c.z)
+      scorch.quaternion.setFromUnitVectors(planeNormal, surfaceNormal(c.x, c.z, normal))
+      scorch.rotateZ(r() * Math.PI * 2)
+      scorch.position.set(c.x, c.y + 0.06 + booms.length * 0.001, c.z)
       scorch.scale.setScalar(0.001)
       scorch.renderOrder = 1
       scene.add(scorch)
@@ -948,7 +996,7 @@ export function ToyboxDriveWorld({
       for (let i = 0; i < N; i++) {
         const a = r() * Math.PI * 2, up = 4 + r() * 6, out = 2 + r() * 5
         ember.push({
-          p: new THREE.Vector3(c.x, 0.8, c.z),
+          p: new THREE.Vector3(c.x, c.y + 0.8, c.z),
           v: new THREE.Vector3(Math.cos(a) * out, up, Math.sin(a) * out),
           r: new THREE.Euler(r() * 3, r() * 3, r() * 3),
           w: new THREE.Vector3((r() - 0.5) * 14, (r() - 0.5) * 14, (r() - 0.5) * 14),
@@ -966,7 +1014,7 @@ export function ToyboxDriveWorld({
       }
       booms.push({ t: 0, c, fire, lobes, smoke, fireMat, smokeMat, scorch, scorchMat, embers, emberMat, ember, puffs, fireGone: false })
       // the blast itself
-      tbExplode(world, [c.x, 0.4, c.z], 4.4, 4.5 + power * 0.6, boomSeed * 31)
+      tbExplode(world, [c.x, c.y + 0.4, c.z], 4.4, 4.5 + power * 0.6, boomSeed * 31)
       if (!still) shake = Math.min(0.45, 0.12 + power * 0.03)
       if (booms.length > 14) {
         // keep the yard from filling up forever: the oldest scorch fades out of the record
@@ -1005,7 +1053,7 @@ export function ToyboxDriveWorld({
             b.smokeMat.dispose()
           }
           flashI = Math.max(flashI, b.t < 1.2 ? Math.max(f.flash, 0.55 * f.scale * (1 - f.burn)) : 0)
-          if (flashI > 0 && b.t < 1.2) flash.position.set(b.c.x, 1.8, b.c.z)
+          if (flashI > 0 && b.t < 1.2) flash.position.set(b.c.x, b.c.y + 1.8, b.c.z)
         }
         // the scorch spreads under the fireball, then stays
         const sc = 3.4 * (0.55 + 0.45 * tbClamp((b.t - 0.35) / 0.8))
@@ -1022,7 +1070,8 @@ export function ToyboxDriveWorld({
             e.r.x += e.w.x * dt
             e.r.y += e.w.y * dt
             e.r.z += e.w.z * dt
-            if (e.p.y < 0.05) { e.p.y = 0.05; e.down = true; e.r.x = 0; e.r.z = 0 }
+            const floor = driveHeight(e.p.x, e.p.z) + 0.06
+            if (e.p.y < floor) { e.p.y = floor; e.down = true; e.r.x = 0; e.r.z = 0 }
           }
           q4.setFromEuler(e.r)
           b.embers.setMatrixAt(i, m4.compose(e.p, q4, s4.set(1, 1, 1)))
@@ -1036,7 +1085,7 @@ export function ToyboxDriveWorld({
           p.mesh.visible = alive
           if (!alive) continue
           const u = (life % 2.4) / 2.4
-          p.mesh.position.set(b.c.x + Math.sin(p.ph * 9 + life) * 0.3, 0.3 + u * 2.2, b.c.z + Math.cos(p.ph * 7) * 0.3)
+          p.mesh.position.set(b.c.x + Math.sin(p.ph * 9 + life) * 0.3, b.c.y + 0.3 + u * 2.2, b.c.z + Math.cos(p.ph * 7) * 0.3)
           p.mesh.scale.setScalar(0.25 + u * 0.55)
           p.mat.opacity = 0.55 * Math.sin(Math.PI * u) * tbClamp((8 - b.t) / 2)
         }
@@ -1085,19 +1134,25 @@ export function ToyboxDriveWorld({
     const placeCamera = (dt: number, t: number) => {
       // Follow the car less closely in narrow frames.
       const fx = tbClamp((camera.aspect - 0.6) * 0.5, 0.08, 0.45)
-      camGoal.set(HOME.x + (car.x - HOME.x) * fx, HOME.y, HOME.z + (car.z - HOME.z) * 0.45)
+      const follow = tbSmooth((Math.hypot(car.x, car.z) - 7) / 9)
+      const viewDistance = dist * (1 + 0.48 * follow)
+      camGoal.set(
+        HOME.x + (car.x - HOME.x) * THREE.MathUtils.lerp(fx, 1, follow),
+        HOME.y + carRoot.position.y,
+        HOME.z + (car.z - HOME.z) * THREE.MathUtils.lerp(0.45, 1, follow),
+      )
       // keep the car itself comfortably inside the frame
-      probeCam.position.set(camGoal.x + Math.sin(YAWC) * Math.cos(EL) * dist, camGoal.y + Math.sin(EL) * dist, camGoal.z + Math.cos(YAWC) * Math.cos(EL) * dist)
+      probeCam.position.set(camGoal.x + Math.sin(YAWC) * Math.cos(EL) * viewDistance, camGoal.y + Math.sin(EL) * viewDistance, camGoal.z + Math.cos(YAWC) * Math.cos(EL) * viewDistance)
       probeCam.lookAt(camGoal)
       probeCam.updateMatrixWorld()
-      ndcCar.set(car.x, 0.5, car.z).project(probeCam)
+      ndcCar.set(car.x, carRoot.position.y + 0.5, car.z).project(probeCam)
       camGoal.z += Math.max(0, -0.62 - ndcCar.y) * dist * 0.35 - Math.max(0, ndcCar.y - 0.7) * dist * 0.35
       camGoal.x += Math.max(0, ndcCar.x - 0.78) * dist * 0.4 - Math.max(0, -0.78 - ndcCar.x) * dist * 0.4
       if (dt > 0) camTarget.lerp(camGoal, tbDamp(dt, 0.6))
       camera.position.set(
-        camTarget.x + Math.sin(YAWC) * Math.cos(EL) * dist,
-        camTarget.y + Math.sin(EL) * dist,
-        camTarget.z + Math.cos(YAWC) * Math.cos(EL) * dist,
+        camTarget.x + Math.sin(YAWC) * Math.cos(EL) * viewDistance,
+        camTarget.y + Math.sin(EL) * viewDistance,
+        camTarget.z + Math.cos(YAWC) * Math.cos(EL) * viewDistance,
       )
       camera.lookAt(camTarget)
       if (shake > 0.001) {
@@ -1128,8 +1183,10 @@ export function ToyboxDriveWorld({
     const onEnter = () => { hover = true }
     const onLeave = () => { hover = false; if (!root.contains(document.activeElement)) keys.clear() }
     let down: { x: number; y: number; t: number } | null = null
-    const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), hit = new THREE.Vector3(), floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
+    const ray = new THREE.Raycaster(), ndc = new THREE.Vector2()
+    const pickable = [ground, landscape.roadMesh, landscape.terrainMesh]
     let tapGoal: THREE.Vector3 | null = null
+    let via: { x: number; z: number }[] = []
     const onDown = (e: PointerEvent) => { if (e.target === canvas) down = { x: e.clientX, y: e.clientY, t: performance.now() } }
     const onUp = (e: PointerEvent) => {
       const d = down
@@ -1138,8 +1195,10 @@ export function ToyboxDriveWorld({
       const r = root.getBoundingClientRect()
       ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
       ray.setFromCamera(ndc, camera)
-      if (ray.ray.intersectPlane(floor, hit)) {
-        tapGoal = hit.clone()
+      const hit = ray.intersectObjects(pickable, false)[0]?.point
+      if (hit && (hit.x / WORLD_RX) ** 2 + (hit.z / WORLD_RZ) ** 2 < 1 && !riverBlocksCar(hit.x, hit.z)) {
+        tapGoal = hit
+        via = crossingWaypoints(car.x, car.z, hit.x, hit.z)
         lastInput = clock
         kick()
       }
@@ -1159,30 +1218,60 @@ export function ToyboxDriveWorld({
     let lastBoom = -10
     let roll = 0, pitch = 0, prevSpeed = 0, bob = 0, bobV = 0
 
-    const update = (dt: number) => {
+    let onTour = false
+    const update = (dt: number, elapsed = dt) => {
       clock += dt
+      climate.advance(elapsed)
+      const road = nearestRoad(car.x, car.z)
+      const courtyard = Math.abs(car.x) <= 16 && Math.abs(car.z) <= 13
+      const offRoad = !courtyard && road.distanceSq > 2.6 ** 2
+      const grip = climate.grip * (offRoad ? 0.86 : 1)
       const kd = (a: string, b: string) => (keys.has(a) || keys.has(b) ? 1 : 0)
       let throttle = kd("ArrowUp", "KeyW") - kd("ArrowDown", "KeyS")
       let turn = kd("ArrowLeft", "KeyA") - kd("ArrowRight", "KeyD")
       if (keys.size) lastInput = clock
       if (!keys.size && tapGoal) {
-        const d = Math.hypot(tapGoal.x - car.x, tapGoal.z - car.z)
-        if (d < 0.7) tapGoal = null
-        else [throttle, turn] = tbSteerTo(car, tapGoal.x, tapGoal.z, Math.min(8.5, 2 + d * 1.2))
+        const target = via[0] ?? tapGoal
+        const d = Math.hypot(target.x - car.x, target.z - car.z)
+        if (d < 0.8) {
+          if (via.length) via.shift()
+          else tapGoal = null
+        } else [throttle, turn] = tbSteerTo(car, target.x, target.z, Math.min(8.5 * grip, 2 + d * 1.2))
         lastInput = clock
       } else if (!keys.size && !still && clock - lastInput > IDLE) {
-        const [tx, tz] = tbLoopTarget(car.x, car.z)
-        ;[throttle, turn] = tbSteerTo(car, tx, tz, TB_LOOP.cruise)
+        if (!courtyard || (clock - lastInput > 20 && Math.abs(car.x) < 2 && car.z > 3 && Math.sin(car.yaw) > 0.8)) onTour = true
+        if (onTour) {
+          const p = roadTarget(road.index)
+          ;[throttle, turn] = tbSteerTo(car, p.x, p.z, 5.4 * grip)
+        } else {
+          const [tx, tz] = tbLoopTarget(car.x, car.z)
+          ;[throttle, turn] = tbSteerTo(car, tx, tz, TB_LOOP.cruise * grip)
+        }
       }
-      tbDrive(car, throttle, turn, dt)
-      tbConfine(car, carProps, 12.5, 8.6)
+      if (keys.size || tapGoal) onTour = false
+      const oldX = car.x, oldZ = car.z, oldY = driveHeight(oldX, oldZ)
+      surfaceNormal(oldX, oldZ, normal)
+      const grade = -(normal.x * Math.sin(car.yaw) + normal.z * Math.cos(car.yaw)) / normal.y
+      tbDrive(car, throttle, turn, dt, grip, grade, offRoad ? 1.45 : 1)
+      tbConfine(car, carProps, WORLD_RX, WORLD_RZ)
+      if (riverBlocksCar(car.x, car.z)) {
+        car.x = oldX; car.z = oldZ; car.speed = 0
+      }
+
+      const y = driveHeight(car.x, car.z)
+      surfaceNormal(car.x, car.z, normal)
+      const forwardSlope = -(normal.x * Math.sin(car.yaw) + normal.z * Math.cos(car.yaw)) / normal.y
+      const rightSlope = -(normal.x * Math.cos(car.yaw) - normal.z * Math.sin(car.yaw)) / normal.y
+      carRoot.position.set(car.x, y, car.z)
+      carRoot.rotation.set(-Math.atan(forwardSlope), car.yaw, Math.atan(rightSlope), "YXZ")
 
       // the car is a kinematic box in the physics world
-      carPhys.p = [car.x, 0.46, car.z]
-      carPhys.q = tbYaw(car.yaw)
-      carPhys.v = [Math.sin(car.yaw) * car.speed, 0, Math.cos(car.yaw) * car.speed]
+      carPhys.p = [car.x, y + 0.46, car.z]
+      carPhys.q = carRoot.quaternion.toArray()
+      carPhys.v = dt > 0 ? [(car.x - oldX) / dt, (y - oldY) / dt, (car.z - oldZ) / dt] : [0, 0, 0]
       carPhys.w = [0, car.yawRate, 0]
       world.carJ = [0, 0, 0]
+      world.grip = climate.grip
       world.crash = null
       const speed0 = car.speed
       tbStep(world, dt)
@@ -1203,8 +1292,6 @@ export function ToyboxDriveWorld({
       }
 
       // car pose, wheels, a springy toy body
-      carRoot.position.set(car.x, 0, car.z)
-      carRoot.rotation.y = car.yaw
       for (const w of wheels) w.rotation.x += (car.speed * dt) / 0.29
       for (const s of steerers) s.rotation.y = car.steer
       const acc = dt > 0 ? (car.speed - prevSpeed) / dt : 0
@@ -1217,14 +1304,18 @@ export function ToyboxDriveWorld({
       ball.position.set(0.32 + tbClamp(bob, -0.3, 0.3) * 0.25, 1.66, -0.45 - tbClamp(bob, -0.3, 0.3) * 0.2)
 
       if (tapGoal) {
-        marker.position.set(tapGoal.x, 0.03, tapGoal.z)
+        marker.position.set(tapGoal.x, tapGoal.y + 0.04, tapGoal.z)
+        marker.quaternion.setFromUnitVectors(planeNormal, surfaceNormal(tapGoal.x, tapGoal.z, normal))
         markerMat.opacity = 0.75
         marker.scale.setScalar(1 + 0.12 * Math.sin(clock * 6))
       } else markerMat.opacity *= Math.exp(-dt / 0.15)
       marker.visible = markerMat.opacity > 0.01
 
       updateBooms(dt)
-      for (const l of lanternLights) l.intensity = 5 + Math.sin(clock * 3.1 + l.position.x) * 0.4
+      applyAtmosphere(climate, elapsed, still, dist)
+      if (!still) landscape.riverTime.value += elapsed
+      const label = climate.phase + " · " + climate.weather
+      if (conditionsRef.current && conditionsRef.current.textContent !== label) conditionsRef.current.textContent = label
       placeCamera(dt, clock)
     }
 
@@ -1236,22 +1327,26 @@ export function ToyboxDriveWorld({
       Math.abs(car.speed) < 0.01 && !keys.size && !tapGoal && booms.every((b) => b.t > 9) && bodies.every((b) => b.asleep) && camTarget.distanceTo(camGoal) < 0.002 && shake < 0.001
     // Capture hook for frame-by-frame review, only when the host page opts in before mount.
     const probe = (window as unknown as { __tbProbe?: boolean }).__tbProbe
-      ? { car, world, booms, paused: false, step: (ms: number) => { for (let t = 0; t < ms - 1e-6; t += 1000 / 60) update(1 / 60); renderer.render(scene, camera); return canvas.toDataURL("image/jpeg", 0.92) } }
+      ? { car, world, booms, climate, paused: false, step: (ms: number) => { for (let t = 0; t < ms - 1e-6; t += 1000 / 60) update(1 / 60); renderer.render(scene, camera); return canvas.toDataURL("image/jpeg", 0.92) } }
       : null
     if (probe) (canvas as unknown as { __tb: unknown }).__tb = probe
     const frame = (now: number) => {
       raf = 0
       if (!onScreen || document.hidden) return
       if (probe && probe.paused) { last = now; raf = requestAnimationFrame(frame); return }
-      const dt = Math.max(0, Math.min(0.05, (now - last) / 1000))
+      const elapsed = Math.max(0, (now - last) / 1000)
       last = now
-      update(dt)
+      update(Math.min(0.05, elapsed), elapsed)
       renderer.render(scene, camera)
-      // with reduced motion nothing moves on its own, so the loop sleeps once the yard is still
-      if (still && settled()) { if (++calm > 3) return } else calm = 0
+      // Parked reduced-motion scenes only wake once a second for light and weather.
+      if (still && settled()) {
+        if (++calm > 3) { idleTimer = window.setTimeout(() => { idleTimer = 0; raf = requestAnimationFrame(frame) }, 1000); return }
+      } else calm = 0
       raf = requestAnimationFrame(frame)
     }
+    let idleTimer = 0
     function kick() {
+      window.clearTimeout(idleTimer)
       if (raf || !onScreen || document.hidden) return
       last = performance.now()
       calm = 0
@@ -1260,17 +1355,19 @@ export function ToyboxDriveWorld({
     const io = new IntersectionObserver(([entry]) => {
       onScreen = entry.isIntersecting
       if (onScreen) kick()
-      else { cancelAnimationFrame(raf); raf = 0 }
+      else { window.clearTimeout(idleTimer); cancelAnimationFrame(raf); raf = 0 }
     })
     io.observe(root)
-    const onVis = () => { if (document.hidden) { cancelAnimationFrame(raf); raf = 0 } else kick() }
+    const onVis = () => { if (document.hidden) { window.clearTimeout(idleTimer); cancelAnimationFrame(raf); raf = 0 } else kick() }
     document.addEventListener("visibilitychange", onVis)
     const ro = new ResizeObserver(() => { fit(); placeCamera(0, clock); renderer.render(scene, camera); kick() })
     ro.observe(root)
+    update(0)
     renderer.render(scene, camera)
     kick()
 
     return () => {
+      window.clearTimeout(idleTimer)
       cancelAnimationFrame(raf)
       io.disconnect()
       ro.disconnect()
@@ -1318,6 +1415,7 @@ export function ToyboxDriveWorld({
     >
       <style>{TB_CSS}</style>
       <div ref={glRef} className="tb-gl" aria-hidden="true" />
+      <span ref={conditionsRef} className="tb-conditions" />
       <div className="tb-foot">
         <p className="tb-hint">
           <span className="tb-keys" aria-hidden="true">
