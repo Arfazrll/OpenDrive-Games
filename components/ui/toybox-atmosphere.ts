@@ -129,5 +129,6 @@ export function createAtmosphere(scene: THREE.Scene, lights: Lighting, random: (
     snowCover.value = state.snow * 0.85
     rain(time, reduced ? 0 : state.rain, car.position.x, car.position.y, car.position.z)
     snow(time, reduced ? 0 : state.snow, car.position.x, car.position.y, car.position.z)
+    return Math.min(1, lamps + 0.2 * clouds)
   }
 }

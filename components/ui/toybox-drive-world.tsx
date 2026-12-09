@@ -5,7 +5,9 @@ import * as THREE from "three"
 import { Font } from "three/addons/loaders/FontLoader.js"
 import helvetikerBold from "three/examples/fonts/helvetiker_bold.typeface.json"
 import { createClimate, createAtmosphere } from "./toybox-atmosphere"
-import { createLandscape, crossingWaypoints, driveHeight, nearestRoad, riverBlocksCar, roadTarget, surfaceNormal, waterLevel, WORLD_RX, WORLD_RZ } from "./toybox-landscape"
+import { createLandscape, crossingWaypoints, driveHeight, nearestRiver, nearestRoad, riverDistance, roadTarget, surfaceNormal, waterDepth, waterLevel } from "./toybox-landscape"
+import { createCountryside } from "./toybox-countryside"
+import { createSoundscape } from "./toybox-sound"
 
 /**
  * Toybox Drive World
@@ -281,7 +283,12 @@ function tbSubstep(world: TbWorld, h: number) {
     tbInto(B, A, cs)
   }
   for (const b of bodies) {
-    if (!b.asleep) for (const s of statics) { tbInto(b, s, cs); tbInto(s, b, cs) }
+    if (!b.asleep) for (const s of statics) {
+      const reach = b.r + s.r + TB.margin
+      if (Math.abs(b.p[0] - s.p[0]) > reach || Math.abs(b.p[2] - s.p[2]) > reach) continue
+      tbInto(b, s, cs)
+      tbInto(s, b, cs)
+    }
     if (car) { tbInto(car, b, cs); tbInto(b, car, cs) }
   }
   for (const c of cs) {
@@ -385,7 +392,7 @@ export function tbLoopTarget(x: number, z: number): [number, number] {
 }
 
 /** Keeps the car out of round props and inside the yard. Returns true on a bump. */
-export function tbConfine(car: TbCar, props: number[][], rx: number, rz: number) {
+export function tbConfine(car: TbCar, props: number[][], rx = Infinity, rz = Infinity) {
   let bump = false
   for (const [x, z, r] of props) {
     const dx = car.x - x, dz = car.z - z, min = r + TB_CAR.radius
@@ -472,6 +479,21 @@ const TB_CSS = `
 .tb-touch { display: none; }
 @media (pointer: coarse) { .tb-keys, .tb-fine { display: none; } .tb-touch { display: inline; } }
 @media (max-width: 520px) { .tb-foot { bottom: calc(var(--tb-g) + 4px); } }
+.tb-music, .tb-pad button { color: var(--tb-cream); background: rgb(42 18 56 / 85%); border: 1px solid rgb(255 243 228 / 45%); font-family: inherit; cursor: pointer; touch-action: manipulation; }
+.tb-music { position: absolute; z-index: 4; top: var(--tb-g); right: var(--tb-g); min-height: 44px; border-radius: 24px; padding: 0 15px; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
+.tb-music:focus-visible, .tb-pad button:focus-visible { outline: 3px solid var(--tb-cream); outline-offset: 3px; }
+.tb-eq { display: flex; align-items: center; gap: 2px; height: 16px; }
+.tb-eq i { width: 3px; height: 7px; border-radius: 2px; background: currentColor; }
+.tb-eq i:nth-child(2) { height: 14px; } .tb-eq i:nth-child(3) { height: 10px; }
+.tb-music[aria-pressed=false] .tb-eq i { height: 2px; }
+.tb-pad { display: none; }
+@media (any-pointer: coarse) {
+  .tb-foot { bottom: max(calc(var(--tb-g) + 64px), calc(env(safe-area-inset-bottom) + 76px)); }
+  .tb-pad { position: absolute; z-index: 4; left: max(var(--tb-g),env(safe-area-inset-left)); right: max(var(--tb-g),env(safe-area-inset-right)); bottom: max(var(--tb-g),env(safe-area-inset-bottom)); display: flex; justify-content: space-between; align-items: end; pointer-events: none; }
+  .tb-pad-group { display: flex; align-items: end; gap: 8px; }
+  .tb-pad button { pointer-events: auto; touch-action: none; height: 54px; width: clamp(46px,12.5vw,60px); border-radius: 16px; font-size: 25px; line-height: 1; box-shadow: 0 3px 0 rgb(42 18 56 / 60%); }
+  .tb-pad button:active, .tb-pad button[data-held] { color: var(--tb-plum); background: var(--tb-cream); transform: translateY(2px); }
+}
 `
 
 export function ToyboxDriveWorld({
@@ -481,6 +503,9 @@ export function ToyboxDriveWorld({
   const rootRef = React.useRef(null as HTMLDivElement | null)
   const glRef = React.useRef(null as HTMLDivElement | null)
   const conditionsRef = React.useRef<HTMLSpanElement>(null)
+  const soundRef = React.useRef<ReturnType<typeof createSoundscape> | null>(null)
+  const [musicOn, setMusicOn] = React.useState(true)
+  const musicPreference = React.useRef(true)
 
   React.useEffect(() => {
     const root = rootRef.current, host = glRef.current
@@ -690,7 +715,8 @@ export function ToyboxDriveWorld({
 
     /* ---------- props: trees, lanterns, benches, stairs ---------- */
     const carProps: number[][] = []
-    const landscape = createLandscape(scene, tbRng(81), carProps)
+    const landscape = createLandscape(scene, carProps)
+    const countryside = createCountryside(scene, landscape.grass)
     for (const mesh of landscape.instances) keep(mesh)
     const statics = landscape.colliders.map(({ center, half }) => tbBox(center, half, 0, TB_PROP))
     const tree = (x: number, z: number, s: number, hue: string[]) => {
@@ -879,6 +905,9 @@ export function ToyboxDriveWorld({
     const car: TbCar = { x: 0, z: TB_LOOP.cz + TB_LOOP.rz, yaw: Math.PI / 2, speed: 0, steer: 0, yawRate: 0 }
     const carPhys = tbBox([car.x, 0.46, car.z], [0.6, 0.38, 1.0], 0, TB_CAR_KIND)
     const world = tbWorld(bodies, statics, carPhys)
+    const sound = createSoundscape()
+    soundRef.current = sound
+    sound.setMusic(musicPreference.current)
     world.groundHeight = driveHeight
     world.waterLevel = waterLevel
     const climate = createClimate()
@@ -1169,34 +1198,64 @@ export function ToyboxDriveWorld({
     let hover = false
     const active = () => root.contains(document.activeElement) || (hover && (document.activeElement === document.body || document.activeElement === null))
     const DRIVE = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyA", "KeyS", "KeyD"]
-    const keys = new Set(DRIVE.slice(0, 0))
+    const keys = new Map<string, string>()
+    const fingers = new Map<number, HTMLButtonElement>()
+    const buttonCode = (target: EventTarget | null) => target instanceof HTMLButtonElement ? target.dataset.drive : undefined
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!DRIVE.includes(e.code) || !active()) return
+      if (!active()) return
+      const code = (e.code === "Space" || e.code === "Enter") ? buttonCode(e.target) : e.code
+      if (!code || !DRIVE.includes(code)) return
+      sound.unlock()
       e.preventDefault()
-      keys.add(e.code)
+      keys.set(e.code, code)
       lastInput = clock
       tapGoal = null
       kick()
     }
     const onKeyUp = (e: KeyboardEvent) => { keys.delete(e.code) }
-    const onBlur = () => keys.clear()
+    const releaseFinger = (e: PointerEvent) => {
+      const button = fingers.get(e.pointerId)
+      fingers.delete(e.pointerId)
+      if (button && !Array.from(fingers.values()).includes(button)) delete button.dataset.held
+      if (down?.id === e.pointerId) down = null
+    }
+    const onBlur = () => {
+      keys.clear()
+      for (const button of fingers.values()) delete button.dataset.held
+      fingers.clear()
+      down = null
+    }
     const onEnter = () => { hover = true }
     const onLeave = () => { hover = false; if (!root.contains(document.activeElement)) keys.clear() }
-    let down: { x: number; y: number; t: number } | null = null
+    let down: { id: number; x: number; y: number; t: number } | null = null
     const ray = new THREE.Raycaster(), ndc = new THREE.Vector2()
-    const pickable = [ground, landscape.roadMesh, landscape.terrainMesh]
     let tapGoal: THREE.Vector3 | null = null
     let via: { x: number; z: number }[] = []
-    const onDown = (e: PointerEvent) => { if (e.target === canvas) down = { x: e.clientX, y: e.clientY, t: performance.now() } }
+    const onDown = (e: PointerEvent) => {
+      sound.unlock()
+      if (e.target instanceof HTMLButtonElement && buttonCode(e.target)) {
+        e.preventDefault()
+        e.target.setPointerCapture(e.pointerId)
+        e.target.dataset.held = ""
+        fingers.set(e.pointerId, e.target)
+        tapGoal = null
+        down = null
+        lastInput = clock
+        kick()
+      } else if (e.target === canvas) down = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() }
+    }
     const onUp = (e: PointerEvent) => {
+      sound.unlock()
+      if (fingers.has(e.pointerId)) { releaseFinger(e); return }
       const d = down
+      if (d?.id !== e.pointerId) return
       down = null
       if (!d || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10 || performance.now() - d.t > 600) return
       const r = root.getBoundingClientRect()
       ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
       ray.setFromCamera(ndc, camera)
-      const hit = ray.intersectObjects(pickable, false)[0]?.point
-      if (hit && (hit.x / WORLD_RX) ** 2 + (hit.z / WORLD_RZ) ** 2 < 1 && !riverBlocksCar(hit.x, hit.z)) {
+      const hit = ray.intersectObjects([ground, landscape.roadMesh, ...countryside.floors], false)[0]?.point
+      if (hit) {
         tapGoal = hit
         via = crossingWaypoints(car.x, car.z, hit.x, hit.z)
         lastInput = clock
@@ -1210,6 +1269,8 @@ export function ToyboxDriveWorld({
     root.addEventListener("pointerleave", onLeave)
     root.addEventListener("pointerdown", onDown)
     root.addEventListener("pointerup", onUp)
+    root.addEventListener("pointercancel", releaseFinger)
+    root.addEventListener("lostpointercapture", releaseFinger)
 
     /* ---------- loop ---------- */
     const IDLE = 4
@@ -1218,19 +1279,40 @@ export function ToyboxDriveWorld({
     let lastBoom = -10
     let roll = 0, pitch = 0, prevSpeed = 0, bob = 0, bobV = 0
 
-    let onTour = false
+    const sceneryBodies = new WeakMap<ReturnType<typeof countryside.colliders>[number], TbBody>()
+    let onTour = false, terrainRevision = -1, puddleWet = 0
     const update = (dt: number, elapsed = dt) => {
       clock += dt
       climate.advance(elapsed)
+      countryside.stream(car.x, car.z)
+      if (terrainRevision !== countryside.revision) {
+        terrainRevision = countryside.revision
+        const nearbyStatics = countryside.colliders().map(prop => {
+          let body = sceneryBodies.get(prop)
+          if (!body) {
+            body = tbBox(prop.center, prop.half, 0, TB_PROP)
+            sceneryBodies.set(prop, body)
+          }
+          return body
+        })
+        world.statics = statics.concat(nearbyStatics)
+      }
       const road = nearestRoad(car.x, car.z)
       const courtyard = Math.abs(car.x) <= 16 && Math.abs(car.z) <= 13
       const offRoad = !courtyard && road.distanceSq > 2.6 ** 2
-      const grip = climate.grip * (offRoad ? 0.86 : 1)
-      const kd = (a: string, b: string) => (keys.has(a) || keys.has(b) ? 1 : 0)
+      const depth = waterDepth(car.x, car.z)
+      const immersion = tbSmooth(depth / 1.6)
+      const grip = climate.grip * (offRoad ? 0.86 : 1) * (1 - immersion * 0.23 - puddleWet * 0.08)
+      const manual = keys.size > 0 || fingers.size > 0
+      const kd = (a: string, b: string) => {
+        for (const code of keys.values()) if (code === a || code === b) return 1
+        for (const button of fingers.values()) if (button.dataset.drive === a) return 1
+        return 0
+      }
       let throttle = kd("ArrowUp", "KeyW") - kd("ArrowDown", "KeyS")
       let turn = kd("ArrowLeft", "KeyA") - kd("ArrowRight", "KeyD")
-      if (keys.size) lastInput = clock
-      if (!keys.size && tapGoal) {
+      if (manual) lastInput = clock
+      if (!manual && tapGoal) {
         const target = via[0] ?? tapGoal
         const d = Math.hypot(target.x - car.x, target.z - car.z)
         if (d < 0.8) {
@@ -1238,7 +1320,7 @@ export function ToyboxDriveWorld({
           else tapGoal = null
         } else [throttle, turn] = tbSteerTo(car, target.x, target.z, Math.min(8.5 * grip, 2 + d * 1.2))
         lastInput = clock
-      } else if (!keys.size && !still && clock - lastInput > IDLE) {
+      } else if (!manual && !still && clock - lastInput > IDLE && road.distanceSq < 24 ** 2) {
         if (!courtyard || (clock - lastInput > 20 && Math.abs(car.x) < 2 && car.z > 3 && Math.sin(car.yaw) > 0.8)) onTour = true
         if (onTour) {
           const p = roadTarget(road.index)
@@ -1248,17 +1330,21 @@ export function ToyboxDriveWorld({
           ;[throttle, turn] = tbSteerTo(car, tx, tz, TB_LOOP.cruise * grip)
         }
       }
-      if (keys.size || tapGoal) onTour = false
+      if (manual || tapGoal) onTour = false
       const oldX = car.x, oldZ = car.z, oldY = driveHeight(oldX, oldZ)
       surfaceNormal(oldX, oldZ, normal)
       const grade = -(normal.x * Math.sin(car.yaw) + normal.z * Math.cos(car.yaw)) / normal.y
-      tbDrive(car, throttle, turn, dt, grip, grade, offRoad ? 1.45 : 1)
-      tbConfine(car, carProps, WORLD_RX, WORLD_RZ)
-      if (riverBlocksCar(car.x, car.z)) {
-        car.x = oldX; car.z = oldZ; car.speed = 0
+      tbDrive(car, throttle, turn, dt, grip, grade * (1 - 0.65 * immersion), offRoad ? 1.45 : 1)
+      if (depth > 0) {
+        car.speed *= Math.exp(-dt * 2.1 * immersion)
+        const drift = dt * immersion * 0.46
+        car.x += drift
+        car.z += drift * (nearestRiver(oldX + 0.5, oldZ) - nearestRiver(oldX - 0.5, oldZ))
       }
+      tbConfine(car, carProps)
+      countryside.near(car.x, car.z, circles => tbConfine(car, circles))
 
-      const y = driveHeight(car.x, car.z)
+      const y = driveHeight(car.x, car.z) + immersion * 0.24
       surfaceNormal(car.x, car.z, normal)
       const forwardSlope = -(normal.x * Math.sin(car.yaw) + normal.z * Math.cos(car.yaw)) / normal.y
       const rightSlope = -(normal.x * Math.cos(car.yaw) - normal.z * Math.sin(car.yaw)) / normal.y
@@ -1268,7 +1354,7 @@ export function ToyboxDriveWorld({
       // the car is a kinematic box in the physics world
       carPhys.p = [car.x, y + 0.46, car.z]
       carPhys.q = carRoot.quaternion.toArray()
-      carPhys.v = dt > 0 ? [(car.x - oldX) / dt, (y - oldY) / dt, (car.z - oldZ) / dt] : [0, 0, 0]
+      carPhys.v = dt > 0 ? [(car.x - oldX) / dt, (driveHeight(car.x, car.z) - oldY) / dt, (car.z - oldZ) / dt] : [0, 0, 0]
       carPhys.w = [0, car.yawRate, 0]
       world.carJ = [0, 0, 0]
       world.grip = climate.grip
@@ -1312,8 +1398,18 @@ export function ToyboxDriveWorld({
       marker.visible = markerMat.opacity > 0.01
 
       updateBooms(dt)
-      applyAtmosphere(climate, elapsed, still, dist)
-      if (!still) landscape.riverTime.value += elapsed
+      const lampLevel = applyAtmosphere(climate, elapsed, still, dist)
+      const nature = countryside.update(elapsed, car.x, car.z, depth, car.speed, climate.rain, lampLevel, still)
+      puddleWet = nature.wet
+      let scrape = 0
+      for (const body of bodies) {
+        if (body.kind !== TB_CRATE || body.asleep) continue
+        const distance = Math.hypot(body.p[0] - car.x, body.p[2] - car.z)
+        if (distance < 12 && tbBottom(body) < driveHeight(body.p[0], body.p[2]) + 0.08) {
+          scrape = Math.max(scrape, Math.hypot(body.v[0], body.v[2]) / (1 + distance * 0.48))
+        }
+      }
+      sound.mix(nature.wind, riverDistance(car.x, car.z), depth, puddleWet, car.speed, scrape, Math.hypot(...world.carJ))
       const label = climate.phase + " · " + climate.weather
       if (conditionsRef.current && conditionsRef.current.textContent !== label) conditionsRef.current.textContent = label
       placeCamera(dt, clock)
@@ -1324,10 +1420,10 @@ export function ToyboxDriveWorld({
     let onScreen = true
     let calm = 0
     const settled = () =>
-      Math.abs(car.speed) < 0.01 && !keys.size && !tapGoal && booms.every((b) => b.t > 9) && bodies.every((b) => b.asleep) && camTarget.distanceTo(camGoal) < 0.002 && shake < 0.001
+      Math.abs(car.speed) < 0.01 && !keys.size && !fingers.size && !tapGoal && !countryside.pending && booms.every((b) => b.t > 9) && bodies.every((b) => b.asleep) && camTarget.distanceTo(camGoal) < 0.002 && shake < 0.001
     // Capture hook for frame-by-frame review, only when the host page opts in before mount.
     const probe = (window as unknown as { __tbProbe?: boolean }).__tbProbe
-      ? { car, world, booms, climate, paused: false, step: (ms: number) => { for (let t = 0; t < ms - 1e-6; t += 1000 / 60) update(1 / 60); renderer.render(scene, camera); return canvas.toDataURL("image/jpeg", 0.92) } }
+      ? { car, world, booms, climate, countryside, sound, paused: false, step: (ms: number) => { for (let t = 0; t < ms - 1e-6; t += 1000 / 60) update(1 / 60); renderer.render(scene, camera); return canvas.toDataURL("image/jpeg", 0.92) } }
       : null
     if (probe) (canvas as unknown as { __tb: unknown }).__tb = probe
     const frame = (now: number) => {
@@ -1354,11 +1450,15 @@ export function ToyboxDriveWorld({
     }
     const io = new IntersectionObserver(([entry]) => {
       onScreen = entry.isIntersecting
+      sound.setVisible(onScreen && !document.hidden)
       if (onScreen) kick()
       else { window.clearTimeout(idleTimer); cancelAnimationFrame(raf); raf = 0 }
     })
     io.observe(root)
-    const onVis = () => { if (document.hidden) { window.clearTimeout(idleTimer); cancelAnimationFrame(raf); raf = 0 } else kick() }
+    const onVis = () => {
+      sound.setVisible(onScreen && !document.hidden)
+      if (document.hidden) { onBlur(); window.clearTimeout(idleTimer); cancelAnimationFrame(raf); raf = 0 } else kick()
+    }
     document.addEventListener("visibilitychange", onVis)
     const ro = new ResizeObserver(() => { fit(); placeCamera(0, clock); renderer.render(scene, camera); kick() })
     ro.observe(root)
@@ -1379,6 +1479,11 @@ export function ToyboxDriveWorld({
       root.removeEventListener("pointerleave", onLeave)
       root.removeEventListener("pointerdown", onDown)
       root.removeEventListener("pointerup", onUp)
+      root.removeEventListener("pointercancel", releaseFinger)
+      root.removeEventListener("lostpointercapture", releaseFinger)
+      sound.dispose()
+      soundRef.current = null
+      countryside.dispose()
       for (const b of booms) { if (!b.fireGone) { b.fireMat.dispose(); b.smokeMat.dispose() } b.embers.dispose() }
       scene.traverse((o) => {
         const m = o as THREE.Mesh
@@ -1416,6 +1521,27 @@ export function ToyboxDriveWorld({
       <style>{TB_CSS}</style>
       <div ref={glRef} className="tb-gl" aria-hidden="true" />
       <span ref={conditionsRef} className="tb-conditions" />
+      <button className="tb-music" type="button" aria-label="Background music" aria-pressed={musicOn}
+        onClick={() => {
+          const next = !musicPreference.current
+          musicPreference.current = next
+          soundRef.current?.setMusic(next)
+          soundRef.current?.unlock()
+          setMusicOn(next)
+        }}>
+        <span className="tb-eq" aria-hidden="true"><i /><i /><i /></span>
+        Music {musicOn ? "on" : "off"}
+      </button>
+      <div className="tb-pad" role="group" aria-label="Driving controls">
+        <div className="tb-pad-group">
+          <button type="button" data-drive="ArrowLeft" aria-label="Steer left">←</button>
+          <button type="button" data-drive="ArrowRight" aria-label="Steer right">→</button>
+        </div>
+        <div className="tb-pad-group">
+          <button type="button" data-drive="ArrowDown" aria-label="Brake or reverse">↓</button>
+          <button type="button" data-drive="ArrowUp" aria-label="Accelerate">↑</button>
+        </div>
+      </div>
       <div className="tb-foot">
         <p className="tb-hint">
           <span className="tb-keys" aria-hidden="true">

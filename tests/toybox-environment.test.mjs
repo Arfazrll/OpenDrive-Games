@@ -2,7 +2,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import * as THREE from "three"
 import { createClimate } from "../components/ui/toybox-atmosphere.ts"
-import { createLandscape, crossingWaypoints, driveHeight, nearestRoad, riverBlocksCar, roadTarget, terrainHeight, waterLevel } from "../components/ui/toybox-landscape.ts"
+import { createLandscape, crossingWaypoints, driveHeight, nearestRoad, nearestRiver, roadTarget, terrainHeight, waterDepth, waterLevel } from "../components/ui/toybox-landscape.ts"
+
+import { createCountryside, TILE_SIZE } from "../components/ui/toybox-countryside.ts"
 
 test("the day wraps from night to morning independently of weather", () => {
   const climate = createClimate(() => 0.37)
@@ -36,19 +38,19 @@ test("weather visits all three conditions, varies its duration and eases tractio
 test("the river has dry crossings aligned with both bridges and a submerged bed elsewhere", () => {
   assert.equal(driveHeight(0, 0), 0)
   assert.ok(driveHeight(6, -40) > 3)
-  assert.ok(riverBlocksCar(0, -20))
+  assert.ok(waterDepth(0, -20) > 1.5)
   assert.ok(terrainHeight(0, -20) < waterLevel(0, -20))
   for (const x of [-24, 24]) {
-    for (let z = -28; z <= -12; z += 0.25) assert.equal(riverBlocksCar(x, z), false)
+    for (let z = -28; z <= -12; z += 0.25) assert.equal(waterDepth(x, z), 0)
     assert.ok(driveHeight(x, -20) > waterLevel(x, -20))
-    assert.ok(riverBlocksCar(x + 2.3, -20))
+    assert.ok(waterDepth(x + 4, -20) > 0)
     assert.deepEqual(crossingWaypoints(x, -9, x, -32), [{ x, z: -11 }, { x, z: -29 }])
   }
 })
 
 test("visible asphalt tracks the collision height on hills, curves and bridge decks", () => {
   const scene = new THREE.Scene()
-  const { roadMesh } = createLandscape(scene, () => 0.42, [])
+  const { roadMesh } = createLandscape(scene, [])
   const ray = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0))
   for (const [x, z] of [[24, -20], [-24, -20], [6, -40], [-27, -34], [30, 12]]) {
     const p = roadTarget(nearestRoad(x, z).index, 0)
@@ -60,4 +62,50 @@ test("visible asphalt tracks the collision height on hills, curves and bridge de
       assert.ok(Math.abs(hit.point.y - driveHeight(sampleX, p.z) - 0.04) < 0.025)
     }
   }
+})
+
+test("the banks east of the bridge leave a driveable gap between rocks and trees", () => {
+  const countryside = createCountryside(new THREE.Scene(), new THREE.MeshStandardMaterial())
+  try {
+    do { countryside.stream(32, -20) } while (countryside.pending)
+    const obstacles = []
+    countryside.near(32, -20, circles => obstacles.push(...circles))
+    const clearLane = Array.from({ length: 17 }, (_, i) => 28 + i * 0.5).some(x => {
+      const center = nearestRiver(x, -20)
+      return obstacles.every(([ox, oz, radius]) => {
+        const closestZ = Math.max(center - 8, Math.min(center + 9, oz))
+        return Math.hypot(ox - x, oz - closestZ) >= radius + 1.5
+      })
+    })
+    assert.ok(clearLane, "a car must be able to enter and leave the water beside the bridge")
+  } finally {
+    countryside.dispose()
+  }
+})
+
+test("travel across signed tile boundaries evicts and regenerates identical terrain and props", () => {
+  const scene = new THREE.Scene()
+  const world = createCountryside(scene, new THREE.MeshStandardMaterial())
+  const settle = (x,z) => { do { world.stream(x,z) } while (world.pending) }
+  settle(0,0)
+  assert.equal(world.count, 25)
+  const home = world.floors.find(m => m.parent.position.x === 0 && m.parent.position.z === 0)
+  const shape = home.geometry.getAttribute("position").array.slice()
+  const props = world.colliders()
+  let released = false
+  home.geometry.addEventListener("dispose", () => { released = true })
+  settle(-21*TILE_SIZE,17*TILE_SIZE)
+  assert.ok(released)
+  assert.equal(world.count,25)
+  assert.ok(world.floors.every(m => m.parent.position.x < -18*TILE_SIZE))
+  const x = -21*TILE_SIZE, z = nearestRiver(x,17*TILE_SIZE)
+  assert.ok(waterDepth(x,z)>1)
+  assert.deepEqual(crossingWaypoints(x,z+10,x,z-10),[])
+  settle(0,0)
+  const returned = world.floors.find(m => m.parent.position.x === 0 && m.parent.position.z === 0)
+  assert.deepEqual(returned.geometry.getAttribute("position").array,shape)
+  assert.deepEqual(world.colliders(),props)
+  world.dispose()
+  assert.equal(world.floors.length,0)
+  assert.equal(scene.children.length,0)
 })

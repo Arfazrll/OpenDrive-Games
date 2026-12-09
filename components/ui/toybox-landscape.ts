@@ -1,14 +1,21 @@
 import * as THREE from "three"
 
-export const WORLD_RX = 58
-export const WORLD_RZ = 54
 const BRIDGE_X = 24
 const ROAD_HALF = 2.6
-const WATER_Y = -0.85
+export const WATER_Y = -0.85
 const smooth = THREE.MathUtils.smoothstep
+export const STREAM_SPACING = 144
 
-export const riverZ = (x: number) => -20 + 1.8 * Math.sin(Math.PI * x / BRIDGE_X)
-const riverDistance = (x: number, z: number) => Math.abs(z - riverZ(x))
+export function riverZ(x: number, channel = 0) {
+  const outer = smooth(Math.abs(x) + Math.abs(channel) * 100, 36, 85)
+  return channel * STREAM_SPACING - 20 + 1.8 * Math.sin(Math.PI * x / BRIDGE_X)
+    + outer * (8 * Math.sin(x * 0.033 + channel) + 3 * Math.sin(x * 0.077))
+}
+export function nearestRiver(x: number, z: number) {
+  const channel = Math.round((z - riverZ(x)) / STREAM_SPACING)
+  return riverZ(x, channel)
+}
+export const riverDistance = (x: number, z: number) => Math.abs(z - nearestRiver(x, z))
 const onDeck = (x: number, z: number) => Math.abs(Math.abs(x) - BRIDGE_X) <= ROAD_HALF + 0.26 && z >= -28 && z <= -12
 const deckHeight = (z: number) => 0.75 * Math.sin(Math.PI * (z + 28) / 16) ** 2
 
@@ -19,7 +26,10 @@ export function terrainHeight(x: number, z: number) {
   const flanks = smooth(Math.abs(x), 16, 42) * (2 + 0.85 * Math.cos(z * 0.12 + x * 0.06)) * smooth(bank, 7, 25)
   const plateau = smooth(-z, 25, 48) * (5.7 + 1.4 * Math.cos(x * 0.1))
   const meadow = smooth(z, 13, 38) * (3.7 + 1.6 * Math.sin(x * 0.1))
-  return flanks + plateau + meadow - 2.5 * (1 - smooth(bank, 2.2, 6.4))
+  const outer = smooth(Math.max(Math.abs(x), Math.abs(z)), 40, 85)
+  const ridges = 7 + 3.8 * Math.sin(x * 0.034 + Math.sin(z * 0.049)) + 2.6 * Math.cos(z * 0.061 - x * 0.015)
+  const land = THREE.MathUtils.lerp(flanks + plateau + meadow, ridges * smooth(bank, 5, 30), outer)
+  return land - 2.5 * (1 - smooth(bank, 1.5, 8.4))
 }
 
 export function driveHeight(x: number, z: number) {
@@ -27,7 +37,11 @@ export function driveHeight(x: number, z: number) {
 }
 
 export function waterLevel(x: number, z: number) {
-  return riverDistance(x, z) < 6.4 && terrainHeight(x, z) < WATER_Y ? WATER_Y : undefined
+  return riverDistance(x, z) < 8.4 && terrainHeight(x, z) < WATER_Y ? WATER_Y : undefined
+}
+
+export function waterDepth(x: number, z: number) {
+  return Math.max(0, (waterLevel(x, z) ?? -Infinity) - driveHeight(x, z))
 }
 
 export function surfaceNormal(x: number, z: number, dst: THREE.Vector3) {
@@ -35,12 +49,9 @@ export function surfaceNormal(x: number, z: number, dst: THREE.Vector3) {
     driveHeight(x, z - 0.1) - driveHeight(x, z + 0.1)).normalize()
 }
 
-export function riverBlocksCar(x: number, z: number) {
-  if (riverDistance(x, z) >= 5.1) return false
-  return Math.abs(Math.abs(x) - BRIDGE_X) > ROAD_HALF - 0.75
-}
-
 export function crossingWaypoints(x: number, z: number, tx: number, tz: number) {
+  // Prefer the bridges for local taps between dry banks. Distant wilderness and river taps are direct.
+  if (Math.max(Math.abs(x), Math.abs(tx)) > 46 || Math.max(Math.abs(z), Math.abs(tz)) > 58 || waterDepth(tx, tz) > 0 || waterDepth(x, z) > 0) return []
   const side = Math.sign(z - riverZ(x))
   if (side === Math.sign(tz - riverZ(tx)) || onDeck(x, z) || onDeck(tx, tz)) return []
   const distance = (bx: number) => Math.hypot(x - bx, z - (-20 + side * 9)) + Math.hypot(tx - bx, tz - (-20 - side * 9))
@@ -95,7 +106,7 @@ function strip(points: THREE.Vector3[], left: number, right: number, lift: numbe
   return geometry
 }
 
-export function createLandscape(scene: THREE.Scene, random: () => number, obstacles: number[][]) {
+export function createLandscape(scene: THREE.Scene, obstacles: number[][]) {
   const colliders: { center: [number, number, number]; half: [number, number, number] }[] = []
   const upright = (x: number, z: number, radius: number, height: number) => {
     obstacles.push([x, z, radius])
@@ -108,70 +119,14 @@ export function createLandscape(scene: THREE.Scene, random: () => number, obstac
     scene.add(mesh)
     return mesh
   }
-  const grass = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true })
-  const terrain = new THREE.PlaneGeometry(176, 176, 176, 176).rotateX(-Math.PI / 2)
-  const ground = terrain.getAttribute("position")
-  const colors: number[] = []
-  const low = new THREE.Color("#a4a360"), high = new THREE.Color("#739773"), sand = new THREE.Color("#d4ac78")
-  const color = new THREE.Color()
-  for (let i = 0; i < ground.count; i++) {
-    const x = ground.getX(i), z = ground.getZ(i), y = terrainHeight(x, z)
-    ground.setY(i, y - 0.035)
-    color.copy(low).lerp(high, smooth(y, 1, 8)).lerp(sand, 1 - smooth(riverDistance(x, z), 4, 8))
-    color.multiplyScalar(0.96 + random() * 0.065)
-    colors.push(color.r, color.g, color.b)
-  }
-  terrain.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3))
-  terrain.computeVertexNormals()
-  const terrainMesh = add(terrain, grass)
+  const grass = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.94 })
   const shoulder = material("#bc9978"), asphalt = material("#45475a"), paint = material("#fff1cc")
   add(strip(highway, -ROAD_HALF - 0.23, ROAD_HALF + 0.23, 0.015), shoulder)
   const roadMesh = add(strip(highway, -ROAD_HALF, ROAD_HALF, 0.04), asphalt)
   add(strip(highway, -0.065, 0.065, 0.058, true), paint)
   for (const side of [-1, 1]) add(strip(highway, side * 2.32 - 0.045, side * 2.32 + 0.045, 0.058), paint)
 
-  const waterMat = new THREE.MeshStandardMaterial({ color: "#427a9b", roughness: 0.28, metalness: 0.12 })
-  const riverTime = { value: 0 }
-  waterMat.onBeforeCompile = shader => {
-    shader.uniforms.uRiverTime = riverTime
-    shader.vertexShader = "varying vec2 vRiver;\n" + shader.vertexShader.replace("#include <begin_vertex>",
-      "#include <begin_vertex>\n vRiver = position.xz;")
-    shader.fragmentShader = "uniform float uRiverTime; varying vec2 vRiver;\n" + shader.fragmentShader.replace("#include <color_fragment>",
-      `#include <color_fragment>
-       float current = sin(vRiver.y * 4.0 + sin(vRiver.x * 0.8 - uRiverTime)) * sin(vRiver.x * 1.7 - uRiverTime * 1.3);
-       diffuseColor.rgb *= 0.96 + current * 0.13;`)
-  }
-  const water = add(new THREE.PlaneGeometry(176, 15).rotateX(-Math.PI / 2), waterMat)
-  water.position.set(0, WATER_Y, -20)
-  const foam = material("#a9dce0")
-  const spans = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.018, 0.06), foam, 160)
   const dummy = new THREE.Object3D()
-  for (let i = 0; i < spans.count; i++) {
-    const x = (random() - 0.5) * 164
-    dummy.position.set(x, WATER_Y + 0.024, riverZ(x) + (random() - 0.5) * 5.8)
-    dummy.scale.set(0.4 + random() * 1.5, 1, 0.7 + random())
-    dummy.rotation.set(0, 0.13 * Math.cos(x * 0.12), 0)
-    dummy.updateMatrix()
-    spans.setMatrixAt(i, dummy.matrix)
-  }
-  scene.add(spans)
-
-  const stones = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1), material("#ffffff"), 110)
-  for (let i = 0; i < stones.count; i++) {
-    let x = (random() - 0.5) * 148
-    if (Math.abs(Math.abs(x) - BRIDGE_X) < 3.5) x += 7
-    const z = riverZ(x) + (i % 2 ? 1 : -1) * (2.4 + random() * 3.1)
-    const size = 0.23 + random() * 0.68
-    dummy.position.set(x, Math.max(terrainHeight(x, z), WATER_Y - 0.24), z)
-    dummy.rotation.set(0.16 * random(), random() * Math.PI * 2, 0.17 * random())
-    dummy.scale.set(size * 1.4, size * 0.64, size)
-    dummy.updateMatrix()
-    stones.setMatrixAt(i, dummy.matrix)
-    stones.setColorAt(i, color.set(i % 3 ? "#a9a59c" : "#c4b4a8"))
-    if (size > 0.45 && !riverBlocksCar(x, z)) upright(x, z, size * 0.85, size * 0.65)
-  }
-  stones.castShadow = stones.receiveShadow = true
-  scene.add(stones)
 
   const iron = material("#405261"), rail = material("#c56948"), concrete = material("#c0a58e")
   const box = new THREE.BoxGeometry(1, 1, 1)
@@ -239,33 +194,5 @@ export function createLandscape(scene: THREE.Scene, random: () => number, obstac
     return mesh
   })
 
-  // Batch the outlying forest into three draw calls. Trunks have matching car obstacles.
-  const trees: THREE.Vector3[] = []
-  for (let i = 0; i < 420; i++) {
-    const x = (random() - 0.5) * 151, z = (random() - 0.5) * 151
-    if ((Math.abs(x) < 17 && Math.abs(z) < 14) || riverDistance(x, z) < 6.6 || nearestRoad(x, z).distanceSq < 22) continue
-    trees.push(new THREE.Vector3(x, terrainHeight(x, z), z))
-  }
-  const forest = [
-    new THREE.InstancedMesh(new THREE.CylinderGeometry(0.14, 0.24, 1.8, 6), material("#724736"), trees.length),
-    new THREE.InstancedMesh(new THREE.ConeGeometry(1.26, 2.4, 7), material("#ffffff"), trees.length),
-    new THREE.InstancedMesh(new THREE.ConeGeometry(0.94, 2.1, 7), material("#ffffff"), trees.length),
-  ]
-  const foliage = ["#39826f", "#56865c", "#779757", "#a69553"]
-  trees.forEach((p, i) => {
-    const scale = 0.75 + random() * 0.85, yaw = random() * Math.PI
-    const tone = color.set(foliage[i % foliage.length])
-    forest.forEach((mesh, layer) => {
-      dummy.position.copy(p)
-      dummy.position.y += [0.85, 2, 3.05][layer] * scale
-      dummy.rotation.set(0, yaw + layer * 0.5, 0)
-      dummy.scale.setScalar(scale)
-      dummy.updateMatrix()
-      mesh.setMatrixAt(i, dummy.matrix)
-      if (layer > 0) mesh.setColorAt(i, tone)
-    })
-    if ((p.x / WORLD_RX) ** 2 + (p.z / WORLD_RZ) ** 2 <= 1.05) upright(p.x, p.z, 0.24 * scale, 1.7 * scale)
-  })
-  for (const mesh of forest) { mesh.castShadow = mesh.receiveShadow = true; scene.add(mesh) }
-  return { terrainMesh, roadMesh, asphalt, grass, riverTime, colliders, instances: [spans, stones, ...structures, ...forest] }
+  return { roadMesh, asphalt, grass, colliders, instances: structures }
 }
