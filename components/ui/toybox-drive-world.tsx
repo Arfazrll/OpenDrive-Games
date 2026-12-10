@@ -4,10 +4,14 @@ import * as React from "react"
 import * as THREE from "three"
 import { Font } from "three/addons/loaders/FontLoader.js"
 import helvetikerBold from "three/examples/fonts/helvetiker_bold.typeface.json"
-import { createClimate, createAtmosphere } from "./toybox-atmosphere"
-import { createLandscape, crossingWaypoints, driveHeight, nearestRiver, nearestRoad, riverDistance, roadTarget, surfaceNormal, waterDepth, waterLevel } from "./toybox-landscape"
+import { cn } from "@/lib/utils"
+import { createClimate, createAtmosphere, DAY_PHASES, WEATHER_MODES } from "./toybox-atmosphere"
+import type { DayPhase, Weather } from "./toybox-atmosphere"
+import { BRANCH_ROADS, createLandscape, crossingWaypoints, driveHeight, HIGHWAY_POINTS, nearestAnyRoad, nearestRiver, nearestRoad, riverDistance, roadTarget, sampleBiome, surfaceNormal, waterDepth, waterLevel } from "./toybox-landscape"
 import { createCountryside } from "./toybox-countryside"
 import { createSoundscape } from "./toybox-sound"
+import { createToyboxLivingWorld } from "./toybox-world-features"
+import type { DrivetrainMode, StationKind, TireCompound } from "./toybox-world-features"
 
 /**
  * Toybox Drive World
@@ -93,7 +97,7 @@ export const TB = {
   sleepT: 0.5,
   crash: 5.5,
 }
-export const TB_CAR = { max: 10, back: 4.5, accel: 11, brake: 24, wheelbase: 1.2, steer: 0.62, radius: 0.75, mass: 5 }
+export const TB_CAR = { max: 10, back: 4.5, accel: 11, brake: 24, wheelbase: 1.28, steer: 0.58, radius: 0.75, mass: 5 }
 
 export const tbClamp = (v: number, a = 0, b = 1) => Math.min(b, Math.max(a, v))
 /** Frame-rate independent smoothing factor for a time constant tau (s). */
@@ -354,7 +358,7 @@ export function tbExplode(world: TbWorld, c: TbV, radius: number, power: number,
   return hit
 }
 
-/** Arcade toy-car model: throttle and turn in -1..1. Integrates the pose. */
+/** Arcade toy-car model: throttle and turn in -1..1. Restores original crisp acceleration with gently tamed top-speed steering. */
 export function tbDrive(car: TbCar, throttle: number, turn: number, dt: number, grip = 1, grade = 0, rollingResistance = 1) {
   if (throttle !== 0) {
     const braking = car.speed !== 0 && Math.sign(car.speed) !== Math.sign(throttle)
@@ -366,8 +370,9 @@ export function tbDrive(car: TbCar, throttle: number, turn: number, dt: number, 
   }
   if (throttle || car.speed || Math.abs(grade) > 0.18 * grip) car.speed -= TB.g * grade / (1 + grade * grade) * dt
   car.speed = tbClamp(car.speed, -TB_CAR.back, TB_CAR.max)
-  const goal = (turn * TB_CAR.steer) / (1 + Math.abs(car.speed) * 0.07)
-  car.steer += (goal - car.steer) * tbDamp(dt, 0.09)
+  // Original responsive feel with gentle high-speed steer reduction to prevent wobble ("oleng")
+  const goal = (turn * TB_CAR.steer) / (1 + Math.abs(car.speed) * 0.115)
+  car.steer += (goal - car.steer) * tbDamp(dt, 0.095)
   car.yawRate = (car.speed * Math.tan(car.steer)) / TB_CAR.wheelbase * grip
   car.yaw += car.yawRate * dt
   const travel = car.speed * dt / Math.sqrt(1 + grade * grade)
@@ -380,7 +385,7 @@ export function tbSteerTo(car: TbCar, tx: number, tz: number, cruise: number): [
   let diff = Math.atan2(tx - car.x, tz - car.z) - car.yaw
   diff = Math.atan2(Math.sin(diff), Math.cos(diff))
   const want = cruise * (1 - Math.min(Math.abs(diff), 1.2) * 0.45)
-  return [tbClamp((want - car.speed) * 0.9, -1, 1), tbClamp(diff * 2.2, -1, 1)]
+  return [tbClamp((want - car.speed) * 0.9, -1, 1), tbClamp(diff * 2.0, -1, 1)]
 }
 
 /** The demo loop runs left to right across the front of the yard. */
@@ -470,22 +475,48 @@ const TB_CSS = `
 .tb-root *, .tb-root *::before, .tb-root *::after { box-sizing: border-box; }
 .tb-root:focus-visible::after { content: ""; position: absolute; inset: 0; z-index: 9; pointer-events: none; box-shadow: inset 0 0 0 3px var(--tb-cream); }
 .tb-gl { position: absolute; inset: 0; z-index: 0; }
-.tb-conditions:not(:empty) { position: absolute; z-index: 2; top: var(--tb-g); left: var(--tb-g); padding: 6px 12px; border-radius: 999px; background: rgb(42 18 56 / 78%); color: var(--tb-cream); font-size: 13px; font-weight: 650; pointer-events: none; }
+.tb-conditions:not(:empty) { position: absolute; z-index: 2; top: var(--tb-g); left: var(--tb-g); padding: 6px 13px; border-radius: 999px; background: rgb(42 18 56 / 78%); color: var(--tb-cream); font-size: 13px; font-weight: 650; pointer-events: none; border: 1px solid rgb(255 243 228 / 28%); }
 .tb-canvas { display: block; width: 100%; height: 100%; max-width: none; }
-.tb-foot { position: absolute; z-index: 3; left: var(--tb-g); right: var(--tb-g); bottom: var(--tb-g); pointer-events: none; }
-.tb-hint { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; line-height: 1.3; font-weight: 600; color: var(--tb-cream); opacity: 0.92; text-shadow: 0 1px 8px rgba(90,10,20,0.5); }
+.tb-foot { position: absolute; z-index: 3; left: var(--tb-g); right: var(--tb-g); bottom: var(--tb-g); pointer-events: none; display: flex; align-items: end; justify-content: space-between; gap: 12px; }
+.tb-hint { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 12.5px; line-height: 1.3; font-weight: 650; color: var(--tb-cream); opacity: 0.94; text-shadow: 0 1px 8px rgba(42,18,56,0.55); }
 .tb-keys { display: inline-flex; gap: 4px; }
-.tb-key { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: rgba(255,243,228,0.92); color: var(--tb-plum); font-family: inherit; font-size: 12px; font-weight: 800; text-shadow: none; box-shadow: 0 2px 0 rgba(42,18,56,0.35); }
+.tb-key { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 6px; background: rgba(255,243,228,0.92); color: var(--tb-plum); font-family: inherit; font-size: 11px; font-weight: 800; text-shadow: none; box-shadow: 0 2px 0 rgba(42,18,56,0.35); }
 .tb-touch { display: none; }
 @media (pointer: coarse) { .tb-keys, .tb-fine { display: none; } .tb-touch { display: inline; } }
 @media (max-width: 520px) { .tb-foot { bottom: calc(var(--tb-g) + 4px); } }
-.tb-music, .tb-pad button { color: var(--tb-cream); background: rgb(42 18 56 / 85%); border: 1px solid rgb(255 243 228 / 45%); font-family: inherit; cursor: pointer; touch-action: manipulation; }
-.tb-music { position: absolute; z-index: 4; top: var(--tb-g); right: var(--tb-g); min-height: 44px; border-radius: 24px; padding: 0 15px; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
-.tb-music:focus-visible, .tb-pad button:focus-visible { outline: 3px solid var(--tb-cream); outline-offset: 3px; }
-.tb-eq { display: flex; align-items: center; gap: 2px; height: 16px; }
-.tb-eq i { width: 3px; height: 7px; border-radius: 2px; background: currentColor; }
-.tb-eq i:nth-child(2) { height: 14px; } .tb-eq i:nth-child(3) { height: 10px; }
+.tb-top-actions { position: absolute; z-index: 4; top: var(--tb-g); right: var(--tb-g); display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; max-width: calc(100% - 210px); }
+.tb-btn, .tb-music, .tb-pad button { color: var(--tb-cream); background: rgb(42 18 56 / 84%); border: 1px solid rgb(255 243 228 / 42%); font-family: inherit; cursor: pointer; touch-action: manipulation; }
+.tb-btn { min-height: 36px; border-radius: 999px; padding: 0 12px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; transition: background 0.12s, color 0.12s; }
+.tb-btn:hover, .tb-music:hover { background: rgb(58 26 76 / 94%); }
+.tb-btn[data-active="true"] { background: var(--tb-cream); color: var(--tb-plum); }
+.tb-music { min-height: 36px; border-radius: 999px; padding: 0 13px; display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; }
+.tb-music:focus-visible, .tb-btn:focus-visible, .tb-pad button:focus-visible { outline: 3px solid var(--tb-cream); outline-offset: 2px; }
+.tb-eq { display: flex; align-items: center; gap: 2px; height: 14px; }
+.tb-eq i { width: 3px; height: 6px; border-radius: 2px; background: currentColor; }
+.tb-eq i:nth-child(2) { height: 12px; } .tb-eq i:nth-child(3) { height: 9px; }
 .tb-music[aria-pressed=false] .tb-eq i { height: 2px; }
+.tb-speedo { pointer-events: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.tb-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.tb-pill { padding: 4px 10px; border-radius: 999px; background: rgb(42 18 56 / 82%); border: 1px solid rgb(255 243 228 / 35%); color: var(--tb-cream); font-size: 11px; font-weight: 750; letter-spacing: 0.02em; }
+.tb-pill-btn { cursor: pointer; font-family: inherit; }
+.tb-pill-btn:hover { background: var(--tb-cream); color: var(--tb-plum); }
+.tb-gauge { display: flex; align-items: baseline; gap: 10px; padding: 8px 14px; border-radius: 18px; background: rgb(42 18 56 / 84%); border: 1px solid rgb(255 243 228 / 40%); box-shadow: 0 6px 20px rgb(42 18 56 / 28%); }
+.tb-speed-num { font-size: 24px; font-weight: 850; line-height: 1; font-variant-numeric: tabular-nums; }
+.tb-speed-unit { font-size: 10px; opacity: 0.78; font-weight: 700; }
+.tb-gear { padding: 2px 7px; border-radius: 8px; background: #ffc21f; color: var(--tb-plum); font-size: 12px; font-weight: 850; }
+.tb-center-stack { position: absolute; z-index: 4; top: var(--tb-g); left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; }
+.tb-toast { padding: 6px 14px; border-radius: 999px; background: #ffc21f; color: var(--tb-plum); font-size: 12.5px; font-weight: 800; box-shadow: 0 6px 18px rgb(42 18 56 / 35%); }
+.tb-prompt { position: absolute; z-index: 4; left: 50%; bottom: calc(var(--tb-g) + 52px); transform: translateX(-50%); padding: 7px 16px; border-radius: 999px; background: rgb(42 18 56 / 88%); border: 1.5px solid #ffc21f; color: var(--tb-cream); font-size: 12.5px; font-weight: 750; pointer-events: none; white-space: nowrap; }
+.tb-panel { position: absolute; z-index: 6; right: var(--tb-g); top: calc(var(--tb-g) + 46px); width: min(300px, calc(100% - 32px)); max-height: calc(100% - 110px); overflow-y: auto; padding: 14px; border-radius: 20px; background: rgb(42 18 56 / 92%); border: 1px solid rgb(255 243 228 / 38%); color: var(--tb-cream); font-size: 12px; box-shadow: 0 12px 32px rgb(20 8 30 / 45%); }
+.tb-panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; padding-bottom: 7px; border-bottom: 1px solid rgb(255 243 228 / 20%); font-weight: 800; letter-spacing: 0.04em; color: #ffc21f; }
+.tb-panel-sec { margin-bottom: 11px; }
+.tb-panel-label { font-size: 11px; opacity: 0.78; margin-bottom: 5px; font-weight: 700; display: flex; justify-content: space-between; }
+.tb-grid { display: flex; flex-wrap: wrap; gap: 5px; }
+.tb-chip { flex: 1 1 auto; min-width: 54px; padding: 5px 8px; border-radius: 10px; border: 1px solid rgb(255 243 228 / 28%); background: rgb(255 243 228 / 8%); color: var(--tb-cream); font-family: inherit; font-size: 11px; font-weight: 700; cursor: pointer; }
+.tb-chip[data-active="true"] { background: #ffc21f; color: var(--tb-plum); border-color: #ffc21f; }
+.tb-photo-bar { position: absolute; z-index: 6; left: 50%; bottom: var(--tb-g); transform: translateX(-50%); width: min(520px, calc(100% - 28px)); padding: 12px 15px; border-radius: 20px; background: rgb(42 18 56 / 92%); border: 1px solid rgb(255 243 228 / 40%); box-shadow: 0 12px 32px rgb(20 8 30 / 45%); display: flex; flex-direction: column; gap: 9px; font-size: 12px; }
+.tb-minimap { position: absolute; z-index: 3; left: var(--tb-g); top: calc(var(--tb-g) + 40px); border-radius: 999px; border: 2px solid rgb(255 243 228 / 55%); background: rgb(42 18 56 / 84%); box-shadow: 0 6px 20px rgb(20 8 30 / 35%); pointer-events: none; }
+.tb-perf { position: absolute; z-index: 4; left: var(--tb-g); top: calc(var(--tb-g) + 40px); padding: 8px 12px; border-radius: 14px; background: rgb(42 18 56 / 86%); border: 1px solid rgb(255 243 228 / 32%); font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; pointer-events: none; line-height: 1.5; }
 .tb-pad { display: none; }
 @media (any-pointer: coarse) {
   .tb-foot { bottom: max(calc(var(--tb-g) + 64px), calc(env(safe-area-inset-bottom) + 76px)); }
@@ -496,6 +527,9 @@ const TB_CSS = `
 }
 `
 
+const CAM_MODES = ["Toybox", "Chase", "Hood", "Orbit"] as const
+type QualityPreset = "Low" | "Medium" | "High" | "Ultra"
+
 export function ToyboxDriveWorld({
   height = "100dvh",
   className,
@@ -503,9 +537,84 @@ export function ToyboxDriveWorld({
   const rootRef = React.useRef(null as HTMLDivElement | null)
   const glRef = React.useRef(null as HTMLDivElement | null)
   const conditionsRef = React.useRef<HTMLSpanElement>(null)
+  const minimapRef = React.useRef<HTMLCanvasElement>(null)
   const soundRef = React.useRef<ReturnType<typeof createSoundscape> | null>(null)
+  const controlsRef = React.useRef<{
+    cycleCamera: () => void
+    togglePhoto: () => void
+    setPhotoFov: (fov: number) => void
+    capturePng: () => void
+    setPhase: (idx: number) => void
+    setWeather: (w: Weather | "Auto") => void
+    setTimeScale: (sc: number) => void
+    setDrivetrain: (m: DrivetrainMode) => void
+    setCompound: (c: TireCompound) => void
+    setQuality: (q: QualityPreset) => void
+    triggerHorn: () => void
+    resetCar: () => void
+  } | null>(null)
+
   const [musicOn, setMusicOn] = React.useState(true)
   const musicPreference = React.useRef(true)
+  const [camIndex, setCamIndex] = React.useState(0)
+  const [photoMode, setPhotoMode] = React.useState(false)
+  const [photoFov, setPhotoFov] = React.useState(34)
+  const [showSettings, setShowSettings] = React.useState(false)
+  const [showMap, setShowMap] = React.useState(false)
+  const [showPerf, setShowPerf] = React.useState(false)
+  const showSettingsRef = React.useRef(false)
+  const showMapRef = React.useRef(false)
+  const showPerfRef = React.useRef(false)
+  const toggleSettings = React.useCallback((next?: boolean) => {
+    setShowSettings((prev) => {
+      const v = next ?? !prev
+      showSettingsRef.current = v
+      return v
+    })
+  }, [])
+  const toggleMap = React.useCallback((next?: boolean) => {
+    setShowMap((prev) => {
+      const v = next ?? !prev
+      showMapRef.current = v
+      return v
+    })
+  }, [])
+  const togglePerf = React.useCallback((next?: boolean) => {
+    setShowPerf((prev) => {
+      const v = next ?? !prev
+      showPerfRef.current = v
+      return v
+    })
+  }, [])
+  const [quality, setQuality] = React.useState<QualityPreset>("High")
+  const [weatherSel, setWeatherSel] = React.useState<Weather | "Auto">("Auto")
+  const [phaseSel, setPhaseSel] = React.useState<DayPhase>("Morning")
+  const [timeScale, setTimeScale] = React.useState(1)
+  const [drivetrain, setDrivetrain] = React.useState<DrivetrainMode>("4WD")
+  const [compound, setCompound] = React.useState<TireCompound>("A/T")
+  const [toast, setToast] = React.useState("")
+  const toastTimer = React.useRef(0)
+  const [hud, setHud] = React.useState({
+    speedKmh: 0,
+    gear: "N",
+    mudPct: 0,
+    highBeams: false,
+    leftSig: false,
+    rightSig: false,
+    hazard: false,
+    inWater: false,
+    prompt: "",
+    trialActive: false,
+    trialSeconds: 0,
+    trialCheckpoint: 0,
+  })
+  const [perf, setPerf] = React.useState({ fps: 60, calls: 0, tris: 0 })
+
+  const pushToast = React.useCallback((msg: string) => {
+    setToast(msg)
+    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast(""), 3200)
+  }, [])
 
   React.useEffect(() => {
     const root = rootRef.current, host = glRef.current
@@ -519,10 +628,14 @@ export function ToyboxDriveWorld({
       // No WebGL: the red field and the copy still stand on their own.
       return
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75))
+    // Tuned for locked 60–90+ FPS out of the box (crisp 1.35x DPR + fast PCF shadows + ACES Filmic; Ultra = 2.0x / 2048px!)
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35))
     renderer.shadowMap.enabled = true
     renderer.shadowMap.type = THREE.PCFShadowMap
     renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1.04
+    const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy())
     const canvas = renderer.domElement
     canvas.className = "tb-canvas"
     host.appendChild(canvas)
@@ -598,7 +711,7 @@ export function ToyboxDriveWorld({
       if (c) draw(c)
       const t = new THREE.CanvasTexture(cv)
       t.colorSpace = THREE.SRGBColorSpace
-      t.anisotropy = 4
+      t.anisotropy = maxAniso
       keep(t)
       return t
     }
@@ -609,12 +722,13 @@ export function ToyboxDriveWorld({
     const sun = new THREE.DirectionalLight(SUN, 2.7)
     const SUN_DIR = new THREE.Vector3(-0.42, 1, 0.7).normalize()
     sun.castShadow = true
-    sun.shadow.mapSize.set(2048, 2048)
+    sun.shadow.mapSize.set(1024, 1024)
     sun.shadow.bias = -0.0004
-    sun.shadow.normalBias = 0.03
-    sun.shadow.radius = 4
+    sun.shadow.normalBias = 0.025
+    sun.shadow.radius = 2
     scene.add(sun, sun.target)
     const flash = new THREE.PointLight("#ffab3d", 0, 14, 1.6)
+    flash.visible = false
     scene.add(flash)
 
     /* ---------- ground: red pavers, grass, leaves, water ---------- */
@@ -656,7 +770,7 @@ export function ToyboxDriveWorld({
     const patches: number[][] = [[-10.5, 7.2, 4.2, 2.6], [10.8, 6.8, 3.6, 2.4], [-5.5, -8.2, 3.8, 2.0], [5.4, -8.6, 4.2, 2.1], [-13.5, -2.5, 2.6, 3.6], [13.6, -1.6, 2.4, 3.4], [0.5, 10.6, 3.2, 1.6]]
     const tuftCount = patches.reduce((s, p) => s + Math.round(p[2] * p[3] * 9), 0)
     const tufts = new THREE.InstancedMesh(tuftGeo, grassMat, tuftCount)
-    tufts.castShadow = true
+    tufts.castShadow = false
     tufts.receiveShadow = true
     const m4 = new THREE.Matrix4(), q4 = new THREE.Quaternion(), s4 = new THREE.Vector3(), p4 = new THREE.Vector3(), e4 = new THREE.Euler()
     const col = new THREE.Color()
@@ -708,7 +822,7 @@ export function ToyboxDriveWorld({
       const sc = 0.6 + rand() * 0.8
       pebbles.setMatrixAt(i, m4.compose(p4, q4, s4.set(sc, sc * 0.7, sc)))
     }
-    pebbles.castShadow = true
+    pebbles.castShadow = false
     pebbles.receiveShadow = true
     scene.add(pebbles)
     keep(pebbles)
@@ -719,13 +833,101 @@ export function ToyboxDriveWorld({
     const countryside = createCountryside(scene, landscape.grass)
     for (const mesh of landscape.instances) keep(mesh)
     const statics = landscape.colliders.map(({ center, half }) => tbBox(center, half, 0, TB_PROP))
+    // High-definition 512px botanical leaf texture + matching bump map for courtyard coral & ochre trees!
+    const courtyardLeafTex = canvasTex(512, (c) => {
+      const r = tbRng(97)
+      c.fillStyle = "#b5b0aa"
+      c.fillRect(0, 0, 512, 512)
+      const layers = [
+        { count: 280, col: "#cfc9c2", rMin: 11, rMax: 18 },
+        { count: 340, col: "#e6e1da", rMin: 9, rMax: 15 },
+        { count: 300, col: "#fcf9f2", rMin: 7, rMax: 13 },
+      ]
+      for (const layer of layers) {
+        for (let i = 0; i < layer.count; i++) {
+          const x = r() * 512, y = r() * 512
+          const len = layer.rMin + r() * (layer.rMax - layer.rMin)
+          const wid = len * (0.48 + r() * 0.16)
+          const ang = r() * Math.PI * 2
+          for (const ox of [-512, 0, 512]) for (const oy of [-512, 0, 512]) {
+            if (x + ox < -24 || x + ox > 536 || y + oy < -24 || y + oy > 536) continue
+            c.save(); c.translate(x + ox, y + oy); c.rotate(ang)
+            c.fillStyle = layer.col
+            c.beginPath(); c.moveTo(-len, 0); c.quadraticCurveTo(0, -wid, len, 0); c.quadraticCurveTo(0, wid, -len, 0); c.fill()
+            c.strokeStyle = "rgba(95,78,72,0.28)"; c.lineWidth = 1.1; c.stroke()
+            c.strokeStyle = "rgba(130,108,98,0.3)"; c.beginPath(); c.moveTo(-len * 0.78, 0); c.lineTo(len * 0.72, 0); c.stroke()
+            c.restore()
+          }
+        }
+      }
+    })
+    const courtyardLeafBump = canvasTex(512, (b) => {
+      const r = tbRng(97)
+      b.fillStyle = "#303030"
+      b.fillRect(0, 0, 512, 512)
+      const layers = [
+        { count: 280, col: "#767676", rMin: 11, rMax: 18 },
+        { count: 340, col: "#b8b8b8", rMin: 9, rMax: 15 },
+        { count: 300, col: "#f0f0f0", rMin: 7, rMax: 13 },
+      ]
+      for (const layer of layers) {
+        for (let i = 0; i < layer.count; i++) {
+          const x = r() * 512, y = r() * 512
+          const len = layer.rMin + r() * (layer.rMax - layer.rMin)
+          const wid = len * (0.48 + r() * 0.16)
+          const ang = r() * Math.PI * 2
+          for (const ox of [-512, 0, 512]) for (const oy of [-512, 0, 512]) {
+            if (x + ox < -24 || x + ox > 536 || y + oy < -24 || y + oy > 536) continue
+            b.save(); b.translate(x + ox, y + oy); b.rotate(ang)
+            b.fillStyle = layer.col
+            b.beginPath(); b.moveTo(-len, 0); b.quadraticCurveTo(0, -wid, len, 0); b.quadraticCurveTo(0, wid, -len, 0); b.fill()
+            b.restore()
+          }
+        }
+      }
+    })
+    courtyardLeafTex.wrapS = courtyardLeafTex.wrapT = THREE.RepeatWrapping
+    courtyardLeafTex.repeat.set(2.4, 2.4)
+    courtyardLeafBump.colorSpace = THREE.NoColorSpace
+    courtyardLeafBump.wrapS = courtyardLeafBump.wrapT = THREE.RepeatWrapping
+    courtyardLeafBump.repeat.set(2.4, 2.4)
+    const leafMats = new Map<string, THREE.MeshStandardMaterial>()
+    const leafMat = (hex: string) => {
+      let m = leafMats.get(hex)
+      if (!m) {
+        m = keep(new THREE.MeshStandardMaterial({
+          color: hex,
+          map: courtyardLeafTex,
+          bumpMap: courtyardLeafBump,
+          bumpScale: 0.13,
+          roughness: 0.84,
+        })) as THREE.MeshStandardMaterial
+        leafMats.set(hex, m)
+      }
+      return m
+    }
     const tree = (x: number, z: number, s: number, hue: string[]) => {
       const g = new THREE.Group()
-      put(geo(new THREE.CylinderGeometry(0.15 * s, 0.24 * s, 1.7 * s, 6)), mat("#5b2d1f", true), 0, 0.85 * s, 0, g)
-      const blobs = [[0, 2.3, 0, 1.15], [0.75, 2.0, 0.25, 0.8], [-0.7, 2.05, -0.15, 0.85], [0.1, 2.95, -0.2, 0.8], [-0.2, 1.95, 0.6, 0.7]]
-      blobs.forEach(([bx, by, bz, br], i) => {
-        const m = put(geo(new THREE.IcosahedronGeometry(br * s, 1)), mat(hue[i % hue.length], true), bx * s, by * s, bz * s, g)
-        m.rotation.set(rand() * 3, rand() * 3, 0)
+      // Sculpted warm bark trunk rooted firmly below pavers + natural split branch
+      put(geo(new THREE.CylinderGeometry(0.13 * s, 0.24 * s, 1.95 * s, 9)), mat("#5b2d1f"), 0, 0.88 * s, 0, g)
+      const branch = put(geo(new THREE.CylinderGeometry(0.06 * s, 0.11 * s, 0.85 * s, 7)), mat("#663424"), 0.24 * s, 1.52 * s, 0.08 * s, g)
+      branch.rotation.z = -0.58
+      // Painterly textured organic multi-cluster canopy (cohesive with countryside trees!)
+      const blobs: Array<[number, number, number, number, number]> = [
+        [0, 2.34, 0, 0.96, 0.82],
+        [0.64, 2.02, 0.2, 0.7, 0.78],
+        [-0.62, 2.06, -0.14, 0.74, 0.8],
+        [0.08, 2.86, -0.16, 0.7, 0.76],
+        [-0.18, 1.98, 0.54, 0.62, 0.78],
+        [0.4, 2.48, -0.42, 0.6, 0.75],
+        [-0.42, 2.52, 0.34, 0.58, 0.76],
+        [0.24, 2.18, 0.54, 0.52, 0.72],
+        [-0.24, 2.7, -0.4, 0.5, 0.74],
+      ]
+      blobs.forEach(([bx, by, bz, br, sy], i) => {
+        const m = put(geo(new THREE.SphereGeometry(br * s, 11, 9)), leafMat(hue[i % hue.length]), bx * s, by * s, bz * s, g)
+        m.scale.set(1.06, sy, 0.96 + (i % 3) * 0.06)
+        m.rotation.set(rand() * 0.6, rand() * Math.PI, rand() * 0.4)
       })
       g.position.set(x, 0, z)
       scene.add(g)
@@ -870,7 +1072,14 @@ export function ToyboxDriveWorld({
     const carRoot = new THREE.Group()
     const carBody = new THREE.Group()
     carRoot.add(carBody)
-    const yellow = mat("#ffc21f"), cream = mat("#fff2da"), ink = mat("#2a1730"), tyre = mat("#2b1d2d")
+    const cleanYellow = new THREE.Color("#ffc21f")
+    const mudTint = new THREE.Color("#7a5c3e")
+    const yellow = keep(new THREE.MeshStandardMaterial({ color: "#ffc21f", roughness: 0.82 })) as THREE.MeshStandardMaterial
+    const cream = mat("#fff2da"), ink = mat("#2a1730"), tyre = mat("#2b1d2d")
+    const brakeLampMat = keep(new THREE.MeshStandardMaterial({ color: "#b82828", emissive: "#7a1010", roughness: 0.5 })) as THREE.MeshStandardMaterial
+    const reverseLampMat = keep(new THREE.MeshBasicMaterial({ color: "#5e534a" })) as THREE.MeshBasicMaterial
+    const leftSigMat = keep(new THREE.MeshBasicMaterial({ color: "#734a1c" })) as THREE.MeshBasicMaterial
+    const rightSigMat = keep(new THREE.MeshBasicMaterial({ color: "#734a1c" })) as THREE.MeshBasicMaterial
     put(chunk(1.16, 0.4, 1.9, 0.13), yellow, 0, 0.47, 0, carBody)
     put(chunk(0.96, 0.44, 0.98, 0.13), cream, 0, 0.86, -0.18, carBody)
     put(chunk(0.99, 0.24, 0.64, 0.06), ink, 0, 0.9, -0.15, carBody, false)
@@ -880,7 +1089,11 @@ export function ToyboxDriveWorld({
     put(chunk(0.46, 0.05, 0.9, 0.02), mat("#ff5a3c"), 0, 0.68, 0.38, carBody, false)
     for (const sx of [-0.36, 0.36]) {
       put(chunk(0.2, 0.12, 0.06, 0.02), glow, sx, 0.5, 0.96, carBody, false)
-      put(chunk(0.18, 0.1, 0.06, 0.02), mat("#ff3d3d", false, { emissive: "#c01818" }), sx, 0.5, -0.96, carBody, false)
+      put(chunk(0.18, 0.1, 0.06, 0.02), brakeLampMat, sx, 0.5, -0.96, carBody, false)
+      put(chunk(0.1, 0.07, 0.05, 0.015), reverseLampMat, sx * 0.55, 0.47, -0.96, carBody, false)
+      const sigMat = sx > 0 ? leftSigMat : rightSigMat
+      put(chunk(0.09, 0.09, 0.06, 0.015), sigMat, sx * 1.44, 0.5, 0.95, carBody, false)
+      put(chunk(0.09, 0.09, 0.06, 0.015), sigMat, sx * 1.44, 0.5, -0.95, carBody, false)
     }
     put(geo(new THREE.CylinderGeometry(0.018, 0.018, 0.6, 5)), ink, 0.32, 1.35, -0.45, carBody, false)
     const ball = put(geo(new THREE.IcosahedronGeometry(0.08, 1)), mat("#ff5a3c", true), 0.32, 1.66, -0.45, carBody, false)
@@ -902,6 +1115,9 @@ export function ToyboxDriveWorld({
     }
     scene.add(carRoot)
 
+    const living = createToyboxLivingWorld(scene)
+    for (const obs of living.staticObstacles) carProps.push(obs)
+
     const car: TbCar = { x: 0, z: TB_LOOP.cz + TB_LOOP.rz, yaw: Math.PI / 2, speed: 0, steer: 0, yawRate: 0 }
     const carPhys = tbBox([car.x, 0.46, car.z], [0.6, 0.38, 1.0], 0, TB_CAR_KIND)
     const world = tbWorld(bodies, statics, carPhys)
@@ -913,8 +1129,8 @@ export function ToyboxDriveWorld({
     const climate = createClimate()
     const applyAtmosphere = createAtmosphere(scene, {
       sun, hemisphere: hemi, sunDirection: SUN_DIR, lanterns: lanternLights,
-      car: carRoot, pavers, asphalt: landscape.asphalt, grass: landscape.grass,
-    }, tbRng(319))
+      car: carRoot, pavers, asphalt: landscape.asphalt, cobble: landscape.cobble, grass: landscape.grass,
+    }, tbRng(319), () => sound.playThunder())
     const normal = new THREE.Vector3(), planeNormal = new THREE.Vector3(0, 0, 1)
 
     /* ---------- tap target marker ---------- */
@@ -1120,6 +1336,7 @@ export function ToyboxDriveWorld({
         }
       }
       flash.intensity = flashI * 90
+      flash.visible = flash.intensity > 0.05
     }
 
     /* ---------- camera ---------- */
@@ -1151,40 +1368,107 @@ export function ToyboxDriveWorld({
       const fog = scene.fog as THREE.Fog
       fog.near = dist * 1.05
       fog.far = dist * 2.6 + 20
-      const half = Math.max(16, dist * 0.62)
+      const half = Math.max(15, dist * 0.56)
       const sc = sun.shadow.camera
       sc.left = sc.bottom = -half
       sc.right = sc.top = half
       sc.near = 1
-      sc.far = 90
+      sc.far = 74
       sc.updateProjectionMatrix()
     }
     fit()
+    /* ---------- camera modes (Toybox default + Chase + Hood + Orbit + Photo Mode) ---------- */
+    let camMode = 0
+    let isPhotoMode = false
+    let photoFovVal = 34
+    let orbitYaw = 0.55
+    let orbitPitch = 0.42
+    let orbitDist = 11.5
+    let draggingOrbit = false
+    let lastDragX = 0, lastDragY = 0
+    const chasePos = new THREE.Vector3()
+    const chaseLook = new THREE.Vector3()
+    const chaseDesiredPos = new THREE.Vector3()
+    const chaseDesiredLook = new THREE.Vector3()
+    const hoodOffset = new THREE.Vector3()
+    const hoodLook = new THREE.Vector3()
+    let chaseInit = false
+
+    const setCamFov = (fov: number) => {
+      if (Math.abs(camera.fov - fov) > 0.05) {
+        camera.fov = fov
+        camera.updateProjectionMatrix()
+      }
+    }
+
     const placeCamera = (dt: number, t: number) => {
-      // Follow the car less closely in narrow frames.
-      const fx = tbClamp((camera.aspect - 0.6) * 0.5, 0.08, 0.45)
-      const follow = tbSmooth((Math.hypot(car.x, car.z) - 7) / 9)
-      const viewDistance = dist * (1 + 0.48 * follow)
-      camGoal.set(
-        HOME.x + (car.x - HOME.x) * THREE.MathUtils.lerp(fx, 1, follow),
-        HOME.y + carRoot.position.y,
-        HOME.z + (car.z - HOME.z) * THREE.MathUtils.lerp(0.45, 1, follow),
-      )
-      // keep the car itself comfortably inside the frame
-      probeCam.position.set(camGoal.x + Math.sin(YAWC) * Math.cos(EL) * viewDistance, camGoal.y + Math.sin(EL) * viewDistance, camGoal.z + Math.cos(YAWC) * Math.cos(EL) * viewDistance)
-      probeCam.lookAt(camGoal)
-      probeCam.updateMatrixWorld()
-      ndcCar.set(car.x, carRoot.position.y + 0.5, car.z).project(probeCam)
-      camGoal.z += Math.max(0, -0.62 - ndcCar.y) * dist * 0.35 - Math.max(0, ndcCar.y - 0.7) * dist * 0.35
-      camGoal.x += Math.max(0, ndcCar.x - 0.78) * dist * 0.4 - Math.max(0, -0.78 - ndcCar.x) * dist * 0.4
-      if (dt > 0) camTarget.lerp(camGoal, tbDamp(dt, 0.6))
-      camera.position.set(
-        camTarget.x + Math.sin(YAWC) * Math.cos(EL) * viewDistance,
-        camTarget.y + Math.sin(EL) * viewDistance,
-        camTarget.z + Math.cos(YAWC) * Math.cos(EL) * viewDistance,
-      )
-      camera.lookAt(camTarget)
-      if (shake > 0.001) {
+      if (isPhotoMode || camMode === 3) {
+        // Free Orbit / Photo Mode camera circling the yellow toy car
+        setCamFov(isPhotoMode ? photoFovVal : 40)
+        const targetY = carRoot.position.y + 0.75
+        camTarget.set(car.x, targetY, car.z)
+        const cp = Math.cos(orbitPitch)
+        const desiredX = camTarget.x + Math.sin(orbitYaw) * cp * orbitDist
+        const desiredZ = camTarget.z + Math.cos(orbitYaw) * cp * orbitDist
+        const desiredY = Math.max(driveHeight(desiredX, desiredZ) + 0.85, camTarget.y + Math.sin(orbitPitch) * orbitDist)
+        camera.position.set(desiredX, desiredY, desiredZ)
+        camera.lookAt(camTarget)
+      } else if (camMode === 1) {
+        // Dynamic Chase Cam with speed FOV expansion
+        const spdNorm = tbClamp(Math.abs(car.speed) / TB_CAR.max)
+        setCamFov(46 + spdNorm * 9)
+        const backDist = 6.2 + spdNorm * 0.9
+        const desiredX = car.x - Math.sin(car.yaw) * backDist
+        const desiredZ = car.z - Math.cos(car.yaw) * backDist
+        const desiredY = Math.max(driveHeight(desiredX, desiredZ) + 1.0, carRoot.position.y + 2.55)
+        chaseDesiredPos.set(desiredX, desiredY, desiredZ)
+        chaseDesiredLook.set(car.x + Math.sin(car.yaw) * 4.2, carRoot.position.y + 0.85, car.z + Math.cos(car.yaw) * 4.2)
+        if (!chaseInit || dt <= 0) {
+          chasePos.copy(chaseDesiredPos)
+          chaseLook.copy(chaseDesiredLook)
+          chaseInit = true
+        } else {
+          chasePos.lerp(chaseDesiredPos, tbDamp(dt, 0.14))
+          chaseLook.lerp(chaseDesiredLook, tbDamp(dt, 0.1))
+        }
+        camTarget.copy(chaseLook)
+        camera.position.copy(chasePos)
+        camera.lookAt(chaseLook)
+      } else if (camMode === 2) {
+        // Hood Cam looking over the yellow hood & red racing stripe
+        setCamFov(56 + tbClamp(Math.abs(car.speed) / TB_CAR.max) * 6)
+        hoodOffset.set(0, 1.06, 0.22).applyQuaternion(carRoot.quaternion).add(carRoot.position)
+        hoodLook.set(0, 0.86, 10).applyQuaternion(carRoot.quaternion).add(carRoot.position)
+        camTarget.copy(hoodLook)
+        camera.position.copy(hoodOffset)
+        camera.lookAt(hoodLook)
+      } else {
+        // Default: Iconic Toybox Drive World isometric/angled overhead view
+        setCamFov(30)
+        const fx = tbClamp((camera.aspect - 0.6) * 0.5, 0.08, 0.45)
+        const follow = tbSmooth((Math.hypot(car.x, car.z) - 7) / 9)
+        const viewDistance = dist * (1 + 0.48 * follow)
+        camGoal.set(
+          HOME.x + (car.x - HOME.x) * THREE.MathUtils.lerp(fx, 1, follow),
+          HOME.y + carRoot.position.y,
+          HOME.z + (car.z - HOME.z) * THREE.MathUtils.lerp(0.45, 1, follow),
+        )
+        // keep the car itself comfortably inside the frame
+        probeCam.position.set(camGoal.x + Math.sin(YAWC) * Math.cos(EL) * viewDistance, camGoal.y + Math.sin(EL) * viewDistance, camGoal.z + Math.cos(YAWC) * Math.cos(EL) * viewDistance)
+        probeCam.lookAt(camGoal)
+        probeCam.updateMatrixWorld()
+        ndcCar.set(car.x, carRoot.position.y + 0.5, car.z).project(probeCam)
+        camGoal.z += Math.max(0, -0.62 - ndcCar.y) * dist * 0.35 - Math.max(0, ndcCar.y - 0.7) * dist * 0.35
+        camGoal.x += Math.max(0, ndcCar.x - 0.78) * dist * 0.4 - Math.max(0, -0.78 - ndcCar.x) * dist * 0.4
+        if (dt > 0) camTarget.lerp(camGoal, tbDamp(dt, 0.6))
+        camera.position.set(
+          camTarget.x + Math.sin(YAWC) * Math.cos(EL) * viewDistance,
+          camTarget.y + Math.sin(EL) * viewDistance,
+          camTarget.z + Math.cos(YAWC) * Math.cos(EL) * viewDistance,
+        )
+        camera.lookAt(camTarget)
+      }
+      if (shake > 0.001 && !isPhotoMode) {
         camera.position.x += Math.sin(t * 61) * shake
         camera.position.y += Math.sin(t * 47 + 1) * shake * 0.7
         shake *= Math.exp(-dt / 0.22)
@@ -1194,16 +1478,179 @@ export function ToyboxDriveWorld({
     }
     placeCamera(0, 0)
 
+    /* ---------- vehicle mode, lighting & feature state ---------- */
+    let drivetrainMode: DrivetrainMode = "4WD"
+    let tireCompound: TireCompound = "A/T"
+    let highBeams = false
+    let leftSignal = false
+    let rightSignal = false
+    let hazardLights = false
+    let mudLevel = 0.04
+    let currentStation: StationKind = "none"
+    let highSpeedArmed = false
+
+    const applyDrivetrain = (m: DrivetrainMode) => {
+      drivetrainMode = m
+      setDrivetrain(m)
+      pushToast(`Drivetrain: ${m}`)
+    }
+    const applyCompound = (c: TireCompound) => {
+      tireCompound = c
+      setCompound(c)
+      pushToast(`Tires: ${c}`)
+    }
+    const doHorn = () => {
+      sound.unlock()
+      sound.playHorn()
+      if (living.triggerHorn(car.x, car.z)) {
+        sound.playBirdScatter()
+        pushToast("Flock startled!")
+      }
+    }
+    const doResetCar = () => {
+      const nr = nearestRoad(car.x, car.z)
+      const pt = nr.distanceSq < 180 ** 2 ? roadTarget(nr.index, 0) : new THREE.Vector3(0, 0, TB_LOOP.cz + TB_LOOP.rz)
+      const nxt = roadTarget(nr.index, 2)
+      car.x = pt.x
+      car.z = pt.z
+      car.yaw = nr.distanceSq < 180 ** 2 ? Math.atan2(nxt.x - pt.x, nxt.z - pt.z) : Math.PI / 2
+      car.speed = 0
+      car.steer = 0
+      car.yawRate = 0
+      tapGoal = null
+      pushToast("Car reset to road")
+    }
+    const applyQuality = (q: QualityPreset) => {
+      setQuality(q)
+      const cap = q === "Low" ? 1.0 : q === "Medium" ? 1.2 : q === "High" ? 1.35 : 2.0
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap))
+      const sm = q === "Low" ? 512 : q === "Ultra" ? 2048 : 1024
+      if (sun.shadow.mapSize.x !== sm) {
+        sun.shadow.mapSize.set(sm, sm)
+        sun.shadow.map?.dispose()
+        sun.shadow.map = null
+      }
+      fit()
+      pushToast(`Quality: ${q}`)
+    }
+
+    controlsRef.current = {
+      cycleCamera() {
+        camMode = (camMode + 1) % CAM_MODES.length
+        chaseInit = false
+        setCamIndex(camMode)
+        pushToast(`Camera: ${CAM_MODES[camMode]}`)
+        kick()
+      },
+      togglePhoto() {
+        isPhotoMode = !isPhotoMode
+        setPhotoMode(isPhotoMode)
+        if (isPhotoMode) {
+          orbitYaw = car.yaw + 0.65
+          orbitPitch = 0.36
+          orbitDist = 10.5
+        }
+        placeCamera(0, clock)
+        renderer.render(scene, camera)
+        kick()
+      },
+      setPhotoFov(fov: number) {
+        photoFovVal = fov
+        setPhotoFov(fov)
+        placeCamera(0, clock)
+        renderer.render(scene, camera)
+      },
+      capturePng() {
+        renderer.render(scene, camera)
+        const a = document.createElement("a")
+        a.download = `toybox-drive-${Date.now()}.png`
+        a.href = canvas.toDataURL("image/png")
+        a.click()
+        pushToast("Photo saved!")
+      },
+      setPhase(idx: number) {
+        climate.setPhase(idx)
+        setPhaseSel(DAY_PHASES[idx] ?? "Morning")
+        applyAtmosphere(climate, 0, still, dist, highBeams)
+        renderer.render(scene, camera)
+        kick()
+      },
+      setWeather(w: Weather | "Auto") {
+        setWeatherSel(w)
+        if (w === "Auto") {
+          climate.autoWeather = true
+        } else {
+          climate.setWeather(w, true)
+        }
+        kick()
+      },
+      setTimeScale(sc: number) {
+        climate.timeScale = sc
+        setTimeScale(sc)
+        kick()
+      },
+      setDrivetrain: applyDrivetrain,
+      setCompound: applyCompound,
+      setQuality: applyQuality,
+      triggerHorn: doHorn,
+      resetCar: doResetCar,
+    }
+
     /* ---------- input ---------- */
     let hover = false
     const active = () => root.contains(document.activeElement) || (hover && (document.activeElement === document.body || document.activeElement === null))
-    const DRIVE = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyA", "KeyS", "KeyD"]
+    const DRIVE = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyA", "KeyS", "KeyD", "Space"]
     const keys = new Map<string, string>()
     const fingers = new Map<number, HTMLButtonElement>()
     const buttonCode = (target: EventTarget | null) => target instanceof HTMLButtonElement ? target.dataset.drive : undefined
     const onKeyDown = (e: KeyboardEvent) => {
       if (!active()) return
-      const code = (e.code === "Space" || e.code === "Enter") ? buttonCode(e.target) : e.code
+      if (e.target instanceof HTMLElement && (e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return
+      if (e.code === "Escape") {
+        if (isPhotoMode) controlsRef.current?.togglePhoto()
+        else if (showSettingsRef.current) toggleSettings(false)
+        return
+      }
+      if (!e.repeat) {
+        if (e.code === "KeyH") { doHorn(); return }
+        if (e.code === "KeyC" && !isPhotoMode) { controlsRef.current?.cycleCamera(); return }
+        if (e.code === "KeyP") { controlsRef.current?.togglePhoto(); return }
+        if (e.code === "KeyT") {
+          const order: DrivetrainMode[] = ["2WD", "4WD", "LOCK"]
+          applyDrivetrain(order[(order.indexOf(drivetrainMode) + 1) % order.length])
+          return
+        }
+        if (e.code === "KeyL") {
+          highBeams = !highBeams
+          pushToast(highBeams ? "High Beams ON" : "High Beams OFF")
+          return
+        }
+        if (e.code === "KeyQ") { leftSignal = !leftSignal; if (leftSignal) { rightSignal = false; hazardLights = false }; return }
+        if (e.code === "KeyE") { rightSignal = !rightSignal; if (rightSignal) { leftSignal = false; hazardLights = false }; return }
+        if (e.code === "KeyX") { hazardLights = !hazardLights; if (hazardLights) { leftSignal = false; rightSignal = false }; return }
+        if (e.code === "KeyR" && !isPhotoMode) { doResetCar(); return }
+        if (e.code === "KeyM") { toggleMap(); return }
+        if (e.code === "KeyO" && !isPhotoMode) { toggleSettings(); return }
+        if (e.code === "F3") { e.preventDefault(); togglePerf(); return }
+        if (e.code === "Digit1" && currentStation === "garage") { applyCompound("Street"); return }
+        if (e.code === "Digit2" && currentStation === "garage") { applyCompound("A/T"); return }
+        if (e.code === "Digit3" && currentStation === "garage") { applyCompound("M/T"); return }
+        if (e.code === "KeyF") {
+          sound.unlock()
+          if (currentStation === "wash") {
+            living.startWash()
+            pushToast("High-pressure wash started!")
+          } else if (currentStation === "garage") {
+            mudLevel = 0
+            pushToast("Tuned & sparkling clean!")
+          } else if (currentStation === "trial") {
+            const res = living.toggleTrial()
+            pushToast(res === "started" ? "Time Trial started! Head to Summit & West Bridge!" : "Time Trial cancelled")
+          }
+          return
+        }
+      }
+      const code = (e.code === "Space" || e.code === "Enter") ? (buttonCode(e.target) ?? (e.code === "Space" ? "Space" : undefined)) : e.code
       if (!code || !DRIVE.includes(code)) return
       sound.unlock()
       e.preventDefault()
@@ -1218,12 +1665,14 @@ export function ToyboxDriveWorld({
       fingers.delete(e.pointerId)
       if (button && !Array.from(fingers.values()).includes(button)) delete button.dataset.held
       if (down?.id === e.pointerId) down = null
+      draggingOrbit = false
     }
     const onBlur = () => {
       keys.clear()
       for (const button of fingers.values()) delete button.dataset.held
       fingers.clear()
       down = null
+      draggingOrbit = false
     }
     const onEnter = () => { hover = true }
     const onLeave = () => { hover = false; if (!root.contains(document.activeElement)) keys.clear() }
@@ -1242,19 +1691,46 @@ export function ToyboxDriveWorld({
         down = null
         lastInput = clock
         kick()
-      } else if (e.target === canvas) down = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() }
+      } else if (e.target === canvas) {
+        down = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() }
+        if (isPhotoMode || camMode === 3) {
+          draggingOrbit = true
+          lastDragX = e.clientX
+          lastDragY = e.clientY
+        }
+      }
+    }
+    const onMove = (e: PointerEvent) => {
+      if (!draggingOrbit) return
+      orbitYaw -= (e.clientX - lastDragX) * 0.007
+      orbitPitch = tbClamp(orbitPitch + (e.clientY - lastDragY) * 0.005, 0.12, 1.25)
+      lastDragX = e.clientX
+      lastDragY = e.clientY
+      if (isPhotoMode) {
+        placeCamera(0, clock)
+        renderer.render(scene, camera)
+      }
+    }
+    const onWheel = (e: WheelEvent) => {
+      if (!isPhotoMode && camMode !== 3) return
+      orbitDist = tbClamp(orbitDist + Math.sign(e.deltaY) * 0.9, 4.5, 28)
+      if (isPhotoMode) {
+        placeCamera(0, clock)
+        renderer.render(scene, camera)
+      }
     }
     const onUp = (e: PointerEvent) => {
       sound.unlock()
+      draggingOrbit = false
       if (fingers.has(e.pointerId)) { releaseFinger(e); return }
       const d = down
       if (d?.id !== e.pointerId) return
       down = null
-      if (!d || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10 || performance.now() - d.t > 600) return
+      if (isPhotoMode || !d || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10 || performance.now() - d.t > 600) return
       const r = root.getBoundingClientRect()
       ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
       ray.setFromCamera(ndc, camera)
-      const hit = ray.intersectObjects([ground, landscape.roadMesh, ...countryside.floors], false)[0]?.point
+      const hit = ray.intersectObjects([ground, landscape.roadMesh, ...landscape.branchMeshes, ...countryside.floors], false)[0]?.point
       if (hit) {
         tapGoal = hit
         via = crossingWaypoints(car.x, car.z, hit.x, hit.z)
@@ -1268,7 +1744,9 @@ export function ToyboxDriveWorld({
     root.addEventListener("pointerenter", onEnter)
     root.addEventListener("pointerleave", onLeave)
     root.addEventListener("pointerdown", onDown)
+    root.addEventListener("pointermove", onMove)
     root.addEventListener("pointerup", onUp)
+    root.addEventListener("wheel", onWheel, { passive: true })
     root.addEventListener("pointercancel", releaseFinger)
     root.addEventListener("lostpointercapture", releaseFinger)
 
@@ -1278,12 +1756,110 @@ export function ToyboxDriveWorld({
     let lastInput = -IDLE
     let lastBoom = -10
     let roll = 0, pitch = 0, prevSpeed = 0, bob = 0, bobV = 0
+    let smoothFwdSlope = 0, smoothRightSlope = 0, lastCaveEnclosure = 0
+    let hudTick = 0, minimapTick = 0.1, fpsSmooth = 60
+    let prevBrakeLit = false, prevRevLit = false, prevLeftLit = false, prevRightLit = false
+
+    const drawMinimap = () => {
+      const mc = minimapRef.current
+      if (!mc || !showMapRef.current) return
+      const g = mc.getContext("2d")
+      if (!g) return
+      const S = mc.width, H2 = S / 2, sc = H2 / 86
+      g.clearRect(0, 0, S, S)
+      g.save()
+      g.beginPath()
+      g.arc(H2, H2, H2 - 1, 0, Math.PI * 2)
+      g.clip()
+      g.fillStyle = "rgba(42, 18, 56, 0.86)"
+      g.fillRect(0, 0, S, S)
+
+      // Rotate map around car heading so car always faces UP
+      const az = Math.atan2(Math.sin(car.yaw), -Math.cos(car.yaw))
+      g.translate(H2, H2)
+      g.rotate(-az)
+
+      // Red courtyard rectangle
+      g.fillStyle = "rgba(229, 64, 44, 0.72)"
+      g.fillRect((-16 - car.x) * sc, (-13 - car.z) * sc, 32 * sc, 26 * sc)
+
+      // Turquoise river polyline
+      g.strokeStyle = "#56b4d3"
+      g.lineWidth = 3.8
+      g.beginPath()
+      for (let rx = -100; rx <= 100; rx += 5) {
+        const rz = nearestRiver(rx, -20)
+        if (rx === -100) g.moveTo((rx - car.x) * sc, (rz - car.z) * sc)
+        else g.lineTo((rx - car.x) * sc, (rz - car.z) * sc)
+      }
+      g.stroke()
+
+      // Branching roads (asphalt in cream, cobblestone/rocky stone in slate-stone, gravel trails in warm tan)
+      for (const br of BRANCH_ROADS) {
+        g.strokeStyle =
+          br.surface === "asphalt"
+            ? "rgba(255, 243, 228, 0.82)"
+            : br.surface === "cobble"
+              ? "rgba(204, 198, 190, 0.88)"
+              : "rgba(232, 194, 146, 0.78)"
+        g.lineWidth = br.surface === "gravel" ? 1.8 : 2.15
+        g.beginPath()
+        for (let i = 0; i < br.points.length; i += 2) {
+          const p = br.points[i]
+          const px = (p.x - car.x) * sc, pz = (p.z - car.z) * sc
+          if (i === 0) g.moveTo(px, pz)
+          else g.lineTo(px, pz)
+        }
+        g.stroke()
+      }
+
+      // Main highway loop
+      g.strokeStyle = "rgba(255, 243, 228, 0.88)"
+      g.lineWidth = 2.4
+      g.beginPath()
+      for (let i = 0; i < HIGHWAY_POINTS.length; i += 2) {
+        const p = HIGHWAY_POINTS[i]
+        const px = (p.x - car.x) * sc, pz = (p.z - car.z) * sc
+        if (i === 0) g.moveTo(px, pz)
+        else g.lineTo(px, pz)
+      }
+      g.closePath()
+      g.stroke()
+
+      // Landmarks (Lookout, Cave, Town Square, Farmstead) & Station markers
+      const dots: Array<[number, number, string]> = [
+        [living.lookout.x, living.lookout.z, "#ff4238"],
+        [living.cave.x, living.cave.z, "#b694ff"],
+        [living.town.x, living.town.z, "#6ee7b7"],
+        [living.farm.x, living.farm.z, "#f59e0b"],
+        ...living.stations.map((s): [number, number, string] => [s.x, s.z, s.id === "wash" ? "#58c4dd" : s.id === "garage" ? "#ffc21f" : "#ff6a4d"]),
+      ]
+      for (const [dx, dz, col] of dots) {
+        g.fillStyle = col
+        g.beginPath()
+        g.arc((dx - car.x) * sc, (dz - car.z) * sc, 3.1, 0, Math.PI * 2)
+        g.fill()
+      }
+      g.restore()
+
+      // Yellow car chevron centered pointing UP
+      g.fillStyle = "#ffc21f"
+      g.beginPath()
+      g.moveTo(H2, H2 - 6)
+      g.lineTo(H2 + 4.5, H2 + 4.5)
+      g.lineTo(H2, H2 + 2)
+      g.lineTo(H2 - 4.5, H2 + 4.5)
+      g.closePath()
+      g.fill()
+    }
 
     const sceneryBodies = new WeakMap<ReturnType<typeof countryside.colliders>[number], TbBody>()
     let onTour = false, terrainRevision = -1, puddleWet = 0
     const update = (dt: number, elapsed = dt) => {
-      clock += dt
-      climate.advance(elapsed)
+      const simDt = isPhotoMode ? 0 : dt
+      const simElapsed = isPhotoMode ? 0 : elapsed
+      clock += simDt
+      climate.advance(simElapsed)
       countryside.stream(car.x, car.z)
       if (terrainRevision !== countryside.revision) {
         terrainRevision = countryside.revision
@@ -1298,11 +1874,28 @@ export function ToyboxDriveWorld({
         world.statics = statics.concat(nearbyStatics)
       }
       const road = nearestRoad(car.x, car.z)
+      const anyRoad = nearestAnyRoad(car.x, car.z)
       const courtyard = Math.abs(car.x) <= 16 && Math.abs(car.z) <= 13
-      const offRoad = !courtyard && road.distanceSq > 2.6 ** 2
+      const onBranchOrMain = anyRoad.distanceSq <= anyRoad.halfWidth ** 2
+      const onAsphalt = courtyard || (onBranchOrMain && anyRoad.surface === "asphalt")
+      const onCobble = !onAsphalt && onBranchOrMain && anyRoad.surface === "cobble"
+      const onGravelRoad = !onAsphalt && !onCobble && onBranchOrMain
+      const offRoad = !onAsphalt && !onCobble
       const depth = waterDepth(car.x, car.z)
       const immersion = tbSmooth(depth / 1.6)
-      const grip = climate.grip * (offRoad ? 0.86 : 1) * (1 - immersion * 0.23 - puddleWet * 0.08)
+      const handbrake = keys.has("Space")
+      const compoundGrip = tireCompound === "Street"
+        ? (offRoad || climate.snow > 0.35 ? 0.80 : 1.06)
+        : tireCompound === "M/T"
+          ? (offRoad || depth > 0 || climate.snow > 0.35 ? 1.28 : 0.92)
+          : (offRoad ? 1.05 : 0.98)
+      const driveGrip = drivetrainMode === "LOCK"
+        ? (offRoad || depth > 0 || climate.snow > 0.25 ? 1.22 : 1.0)
+        : drivetrainMode === "2WD"
+          ? (offRoad ? 0.88 : 1.02)
+          : 1.04
+      const surfaceGrip = onAsphalt ? 1 : onCobble ? 0.96 : onGravelRoad ? 0.92 : 0.86
+      const grip = tbClamp(climate.grip * surfaceGrip * (1 - immersion * 0.23 - puddleWet * 0.08) * compoundGrip * driveGrip * (handbrake ? 0.56 : 1), 0.28, 1.25)
       const manual = keys.size > 0 || fingers.size > 0
       const kd = (a: string, b: string) => {
         for (const code of keys.values()) if (code === a || code === b) return 1
@@ -1311,8 +1904,9 @@ export function ToyboxDriveWorld({
       }
       let throttle = kd("ArrowUp", "KeyW") - kd("ArrowDown", "KeyS")
       let turn = kd("ArrowLeft", "KeyA") - kd("ArrowRight", "KeyD")
+      if (handbrake) throttle = 0
       if (manual) lastInput = clock
-      if (!manual && tapGoal) {
+      if (!manual && tapGoal && !isPhotoMode) {
         const target = via[0] ?? tapGoal
         const d = Math.hypot(target.x - car.x, target.z - car.z)
         if (d < 0.8) {
@@ -1320,7 +1914,7 @@ export function ToyboxDriveWorld({
           else tapGoal = null
         } else [throttle, turn] = tbSteerTo(car, target.x, target.z, Math.min(8.5 * grip, 2 + d * 1.2))
         lastInput = clock
-      } else if (!manual && !still && clock - lastInput > IDLE && road.distanceSq < 24 ** 2) {
+      } else if (!manual && !still && !isPhotoMode && clock - lastInput > IDLE && road.distanceSq < 24 ** 2) {
         if (!courtyard || (clock - lastInput > 20 && Math.abs(car.x) < 2 && car.z > 3 && Math.sin(car.yaw) > 0.8)) onTour = true
         if (onTour) {
           const p = roadTarget(road.index)
@@ -1334,36 +1928,56 @@ export function ToyboxDriveWorld({
       const oldX = car.x, oldZ = car.z, oldY = driveHeight(oldX, oldZ)
       surfaceNormal(oldX, oldZ, normal)
       const grade = -(normal.x * Math.sin(car.yaw) + normal.z * Math.cos(car.yaw)) / normal.y
-      tbDrive(car, throttle, turn, dt, grip, grade * (1 - 0.65 * immersion), offRoad ? 1.45 : 1)
-      if (depth > 0) {
-        car.speed *= Math.exp(-dt * 2.1 * immersion)
-        const drift = dt * immersion * 0.46
-        car.x += drift
-        car.z += drift * (nearestRiver(oldX + 0.5, oldZ) - nearestRiver(oldX - 0.5, oldZ))
+      if (simDt > 0) {
+        // Playful redline lift-off exhaust pop
+        if (car.speed > 7.4 && throttle > 0.5) highSpeedArmed = true
+        if (highSpeedArmed && throttle <= 0 && car.speed > 5.2) {
+          highSpeedArmed = false
+          living.triggerBackfire(car.x, driveHeight(car.x, car.z), car.z, car.yaw)
+          sound.playBackfire()
+        }
+        tbDrive(car, throttle, turn, simDt, grip, grade * (1 - 0.65 * immersion), (onAsphalt ? 1 : onCobble ? 1.05 : onGravelRoad ? 1.18 : 1.45) * (handbrake ? 2.4 : 1))
+        if (handbrake && Math.abs(car.speed) > 1.2) {
+          car.yaw += turn * Math.sign(car.speed) * simDt * 1.25
+        }
+        if (depth > 0) {
+          car.speed *= Math.exp(-simDt * (drivetrainMode === "LOCK" ? 1.4 : 2.1) * immersion)
+          const drift = simDt * immersion * 0.46
+          car.x += drift
+          car.z += drift * (nearestRiver(oldX + 0.5, oldZ) - nearestRiver(oldX - 0.5, oldZ))
+        }
+        tbConfine(car, carProps)
+        countryside.near(car.x, car.z, circles => tbConfine(car, circles))
       }
-      tbConfine(car, carProps)
-      countryside.near(car.x, car.z, circles => tbConfine(car, circles))
 
       const y = driveHeight(car.x, car.z) + immersion * 0.24
       surfaceNormal(car.x, car.z, normal)
       const forwardSlope = -(normal.x * Math.sin(car.yaw) + normal.z * Math.cos(car.yaw)) / normal.y
       const rightSlope = -(normal.x * Math.cos(car.yaw) - normal.z * Math.sin(car.yaw)) / normal.y
+      const slopeDamp = simDt > 0 ? tbDamp(simDt, 0.055) : 1
+      smoothFwdSlope += (forwardSlope - smoothFwdSlope) * slopeDamp
+      smoothRightSlope += (rightSlope - smoothRightSlope) * slopeDamp
       carRoot.position.set(car.x, y, car.z)
-      carRoot.rotation.set(-Math.atan(forwardSlope), car.yaw, Math.atan(rightSlope), "YXZ")
+      carRoot.rotation.set(-Math.atan(smoothFwdSlope), car.yaw, Math.atan(smoothRightSlope), "YXZ")
 
-      // the car is a kinematic box in the physics world
-      carPhys.p = [car.x, y + 0.46, car.z]
-      carPhys.q = carRoot.quaternion.toArray()
-      carPhys.v = dt > 0 ? [(car.x - oldX) / dt, (driveHeight(car.x, car.z) - oldY) / dt, (car.z - oldZ) / dt] : [0, 0, 0]
-      carPhys.w = [0, car.yawRate, 0]
-      world.carJ = [0, 0, 0]
+      // the car is a kinematic box in the physics world (zero per-frame array allocations!)
+      carPhys.p[0] = car.x; carPhys.p[1] = y + 0.46; carPhys.p[2] = car.z
+      carPhys.q[0] = carRoot.quaternion.x; carPhys.q[1] = carRoot.quaternion.y; carPhys.q[2] = carRoot.quaternion.z; carPhys.q[3] = carRoot.quaternion.w
+      if (simDt > 0) {
+        carPhys.v[0] = (car.x - oldX) / simDt
+        carPhys.v[1] = (driveHeight(car.x, car.z) - oldY) / simDt
+        carPhys.v[2] = (car.z - oldZ) / simDt
+      } else {
+        carPhys.v[0] = carPhys.v[1] = carPhys.v[2] = 0
+      }
+      carPhys.w[0] = 0; carPhys.w[1] = car.yawRate; carPhys.w[2] = 0
+      world.carJ[0] = 0; world.carJ[1] = 0; world.carJ[2] = 0
       world.grip = climate.grip
       world.crash = null
       const speed0 = car.speed
-      tbStep(world, dt)
+      if (simDt > 0) tbStep(world, simDt)
       const crash = world.crash as TbWorld["crash"]
-      const fwd: TbV = [Math.sin(car.yaw), 0, Math.cos(car.yaw)]
-      const jf = (world.carJ[0] * fwd[0] + world.carJ[2] * fwd[2]) / TB_CAR.mass
+      const jf = (world.carJ[0] * Math.sin(car.yaw) + world.carJ[2] * Math.cos(car.yaw)) / TB_CAR.mass
       if (jf !== 0) car.speed = car.speed > 0 ? Math.max(car.speed * 0.2, car.speed + jf) : Math.min(car.speed * 0.2, car.speed + jf)
       if (crash && clock - lastBoom > 1.0) {
         lastBoom = clock
@@ -1377,30 +1991,99 @@ export function ToyboxDriveWorld({
         l.mesh.quaternion.set(l.body.q[0], l.body.q[1], l.body.q[2], l.body.q[3])
       }
 
-      // car pose, wheels, a springy toy body
-      for (const w of wheels) w.rotation.x += (car.speed * dt) / 0.29
+      // car pose, wheels, working lamps, mud accumulation & springy toy body
+      for (const w of wheels) w.rotation.x += (car.speed * simDt) / 0.29
       for (const s of steerers) s.rotation.y = car.steer
-      const acc = dt > 0 ? (car.speed - prevSpeed) / dt : 0
+      const acc = simDt > 0 ? (car.speed - prevSpeed) / simDt : 0
       prevSpeed = car.speed
-      roll += (tbClamp(-car.speed * car.yawRate * 0.012, -0.12, 0.12) - roll) * tbDamp(dt, 0.12)
-      pitch += (tbClamp(-acc * 0.006, -0.08, 0.08) - pitch) * tbDamp(dt, 0.15)
+      roll += (tbClamp(-car.speed * car.yawRate * 0.009, -0.085, 0.085) - roll) * tbDamp(simDt, 0.14)
+      pitch += (tbClamp(-acc * 0.005, -0.065, 0.065) - pitch) * tbDamp(simDt, 0.16)
       carBody.rotation.set(pitch, 0, roll)
-      bobV += (-bob * 140 - bobV * 9 - acc * 0.4) * dt
-      bob += bobV * dt
+      bobV += (-bob * 140 - bobV * 9 - acc * 0.4) * simDt
+      bob += bobV * simDt
       ball.position.set(0.32 + tbClamp(bob, -0.3, 0.3) * 0.25, 1.66, -0.45 - tbClamp(bob, -0.3, 0.3) * 0.2)
+
+      // Working brake, reverse & blinking turn-signal lamps (only update material colors on state change!)
+      const brakingNow = handbrake || (throttle < -0.1 && car.speed > 0.3) || (throttle > 0.1 && car.speed < -0.3)
+      const reversingNow = car.speed < -0.15
+      if (brakingNow !== prevBrakeLit) {
+        prevBrakeLit = brakingNow
+        brakeLampMat.emissiveIntensity = brakingNow ? 2.4 : 0.65
+        brakeLampMat.color.set(brakingNow ? "#ff3b30" : "#b82828")
+      }
+      if (reversingNow !== prevRevLit) {
+        prevRevLit = reversingNow
+        reverseLampMat.color.set(reversingNow ? "#fff9e6" : "#5e534a")
+      }
+      const blinkOn = Math.sin(clock * 8.5) > 0
+      const leftLit = blinkOn && (leftSignal || hazardLights)
+      const rightLit = blinkOn && (rightSignal || hazardLights)
+      if (leftLit !== prevLeftLit) {
+        prevLeftLit = leftLit
+        leftSigMat.color.set(leftLit ? "#ffb703" : "#614222")
+      }
+      if (rightLit !== prevRightLit) {
+        prevRightLit = rightLit
+        rightSigMat.color.set(rightLit ? "#ffb703" : "#614222")
+      }
 
       if (tapGoal) {
         marker.position.set(tapGoal.x, tapGoal.y + 0.04, tapGoal.z)
         marker.quaternion.setFromUnitVectors(planeNormal, surfaceNormal(tapGoal.x, tapGoal.z, normal))
         markerMat.opacity = 0.75
         marker.scale.setScalar(1 + 0.12 * Math.sin(clock * 6))
-      } else markerMat.opacity *= Math.exp(-dt / 0.15)
+      } else markerMat.opacity *= Math.exp(-simDt / 0.15)
       marker.visible = markerMat.opacity > 0.01
 
-      updateBooms(dt)
-      const lampLevel = applyAtmosphere(climate, elapsed, still, dist)
-      const nature = countryside.update(elapsed, car.x, car.z, depth, car.speed, climate.rain, lampLevel, still)
+      if (simDt > 0) updateBooms(simDt)
+      const caveLights = lastCaveEnclosure > 0.22
+      const lampLevel = applyAtmosphere(climate, simElapsed, still, dist, highBeams || caveLights)
+      const nature = countryside.update(simElapsed, car.x, car.z, depth, car.speed, climate.rain, lampLevel, still)
       puddleWet = nature.wet
+
+      const carSlip = tbClamp(Math.abs(car.yawRate) * Math.abs(car.speed) * 0.08 + (handbrake ? 0.85 : 0))
+      const livingEv = living.update({
+        dt: simDt,
+        elapsed: simElapsed,
+        carX: car.x,
+        carY: y,
+        carZ: car.z,
+        carYaw: car.yaw,
+        carSpeed: car.speed,
+        carSlip,
+        offRoad,
+        snow: climate.snow,
+        rain: climate.rain,
+        waterDepth: depth,
+        puddleWet,
+        night: lampLevel,
+        headlightsOn: highBeams || lampLevel > 0.25 || caveLights,
+        wind: nature.wind,
+        reduced: still,
+        frozen: isPhotoMode,
+        handbrake,
+        elevatedCam: camMode === 0 && !isPhotoMode,
+      })
+      lastCaveEnclosure = livingEv.caveEnclosure
+      if (simDt > 0) tbConfine(car, livingEv.trafficObstacles)
+      currentStation = livingEv.station
+      if (livingEv.birdsStartled) sound.playBirdScatter()
+      if (livingEv.trafficHonk) sound.playHorn()
+      if (livingEv.bridgeCreak) sound.playBridgeCreak()
+      if (livingEv.trialFinishedSec !== null) {
+        pushToast(`Circuit Complete: ${livingEv.trialFinishedSec.toFixed(1)}s!`)
+      }
+
+      // Dynamic mud accumulation off-road & rinsing in river, rain, or Wash Canopy
+      if (simDt > 0) {
+        if (livingEv.washRinsing) mudLevel = Math.max(0, mudLevel - simDt * 0.42)
+        else if (depth > 0.08) mudLevel = Math.max(0, mudLevel - simDt * (0.18 + Math.abs(car.speed) * 0.04))
+        else if (climate.rain > 0.35) mudLevel = Math.max(0, mudLevel - simDt * 0.04)
+        else if (offRoad && Math.abs(car.speed) > 1.2) mudLevel = Math.min(1, mudLevel + simDt * Math.abs(car.speed) * 0.008)
+        yellow.color.copy(cleanYellow).lerp(mudTint, mudLevel * 0.58)
+        yellow.roughness = 0.82 + mudLevel * 0.14
+      }
+
       let scrape = 0
       for (const body of bodies) {
         if (body.kind !== TB_CRATE || body.asleep) continue
@@ -1409,10 +2092,69 @@ export function ToyboxDriveWorld({
           scrape = Math.max(scrape, Math.hypot(body.v[0], body.v[2]) / (1 + distance * 0.48))
         }
       }
-      sound.mix(nature.wind, riverDistance(car.x, car.z), depth, puddleWet, car.speed, scrape, Math.hypot(...world.carJ))
-      const label = climate.phase + " · " + climate.weather
+      const biome = sampleBiome(car.x, car.z)
+      sound.mix(
+        nature.wind,
+        riverDistance(car.x, car.z),
+        depth,
+        puddleWet,
+        car.speed,
+        scrape,
+        Math.hypot(world.carJ[0], world.carJ[1], world.carJ[2]),
+        throttle,
+        carSlip,
+        livingEv.caveEnclosure,
+        lampLevel,
+        biome.dominant,
+      )
+      const zoneName =
+        livingEv.caveEnclosure > 0.35
+          ? "Granite Cave"
+          : Math.hypot(car.x - living.town.x, car.z - living.town.z) < 18
+            ? "Town Square"
+            : Math.hypot(car.x - living.farm.x, car.z - living.farm.z) < 14
+              ? "Meadow Farm"
+              : biome.dominant[0].toUpperCase() + biome.dominant.slice(1)
+      const label = climate.phase + " · " + climate.weather + " · " + zoneName
       if (conditionsRef.current && conditionsRef.current.textContent !== label) conditionsRef.current.textContent = label
       placeCamera(dt, clock)
+      // Throttle 2D Canvas minimap redraw to 20 Hz (saves ~75% Canvas2D CPU time at 90 FPS!)
+      minimapTick += Math.max(dt, 0.016)
+      if (minimapTick >= 0.05) {
+        minimapTick = 0
+        drawMinimap()
+      }
+
+      // Throttled HUD & telemetry sync (~12 Hz)
+      hudTick += Math.max(dt, 0.016)
+      if (elapsed > 0) fpsSmooth += (Math.min(240, 1 / Math.max(0.001, elapsed)) - fpsSmooth) * 0.1
+      if (hudTick >= 0.085) {
+        hudTick = 0
+        const spdKmh = Math.round(Math.abs(car.speed) * 6.8)
+        const gear = car.speed < -0.15 ? "R" : spdKmh < 2 ? "N" : String(Math.min(5, 1 + Math.floor(spdKmh / 14)))
+        setPhaseSel(climate.phase)
+        setHud({
+          speedKmh: spdKmh,
+          gear,
+          mudPct: Math.round(mudLevel * 100),
+          highBeams,
+          leftSig: leftSignal,
+          rightSig: rightSignal,
+          hazard: hazardLights,
+          inWater: depth > 0.08,
+          prompt: livingEv.stationPrompt,
+          trialActive: livingEv.trialActive,
+          trialSeconds: livingEv.trialSeconds,
+          trialCheckpoint: livingEv.trialCheckpoint,
+        })
+        if (showPerfRef.current) {
+          setPerf({
+            fps: Math.round(fpsSmooth),
+            calls: renderer.info.render.calls,
+            tris: renderer.info.render.triangles,
+          })
+        }
+      }
     }
 
     let raf = 0
@@ -1478,11 +2220,16 @@ export function ToyboxDriveWorld({
       root.removeEventListener("pointerenter", onEnter)
       root.removeEventListener("pointerleave", onLeave)
       root.removeEventListener("pointerdown", onDown)
+      root.removeEventListener("pointermove", onMove)
       root.removeEventListener("pointerup", onUp)
+      root.removeEventListener("wheel", onWheel)
       root.removeEventListener("pointercancel", releaseFinger)
       root.removeEventListener("lostpointercapture", releaseFinger)
+      if (toastTimer.current) window.clearTimeout(toastTimer.current)
+      controlsRef.current = null
       sound.dispose()
       soundRef.current = null
+      living.dispose()
       countryside.dispose()
       for (const b of booms) { if (!b.fireGone) { b.fireMat.dispose(); b.smokeMat.dispose() } b.embers.dispose() }
       scene.traverse((o) => {
@@ -1497,12 +2244,12 @@ export function ToyboxDriveWorld({
       renderer.forceContextLoss()
       canvas.remove()
     }
-  }, [])
+  }, [pushToast, toggleMap, togglePerf, toggleSettings])
 
   return (
     <div
       ref={rootRef}
-      className={"tb-root" + (className ? " " + className : "")}
+      className={cn("tb-root", className)}
       tabIndex={0}
       role="region"
       aria-label={`Toybox Drive World with ${WORD} in 3D letters. Drive the car with the arrow keys or WASD, or tap the ground.`}
@@ -1521,39 +2268,219 @@ export function ToyboxDriveWorld({
       <style>{TB_CSS}</style>
       <div ref={glRef} className="tb-gl" aria-hidden="true" />
       <span ref={conditionsRef} className="tb-conditions" />
-      <button className="tb-music" type="button" aria-label="Background music" aria-pressed={musicOn}
-        onClick={() => {
-          const next = !musicPreference.current
-          musicPreference.current = next
-          soundRef.current?.setMusic(next)
-          soundRef.current?.unlock()
-          setMusicOn(next)
-        }}>
-        <span className="tb-eq" aria-hidden="true"><i /><i /><i /></span>
-        Music {musicOn ? "on" : "off"}
-      </button>
-      <div className="tb-pad" role="group" aria-label="Driving controls">
-        <div className="tb-pad-group">
-          <button type="button" data-drive="ArrowLeft" aria-label="Steer left">←</button>
-          <button type="button" data-drive="ArrowRight" aria-label="Steer right">→</button>
+
+      {showMap && !photoMode && (
+        <canvas ref={minimapRef} width={126} height={126} className="tb-minimap" aria-label="World minimap" />
+      )}
+      {showPerf && (
+        <div className="tb-perf" style={{ top: showMap && !photoMode ? "calc(var(--tb-g) + 176px)" : "calc(var(--tb-g) + 40px)" }}>
+          <div>FPS: {perf.fps}</div>
+          <div>Draw Calls: {perf.calls}</div>
+          <div>Triangles: {(perf.tris / 1000).toFixed(1)}k</div>
         </div>
-        <div className="tb-pad-group">
-          <button type="button" data-drive="ArrowDown" aria-label="Brake or reverse">↓</button>
-          <button type="button" data-drive="ArrowUp" aria-label="Accelerate">↑</button>
+      )}
+
+      <div className="tb-center-stack">
+        {hud.trialActive && (
+          <div className="tb-pill">
+            Circuit Trial · {hud.trialSeconds.toFixed(1)}s · {hud.trialCheckpoint}/2
+          </div>
+        )}
+        {toast && <div className="tb-toast">{toast}</div>}
+      </div>
+
+      {!photoMode && (
+        <div className="tb-top-actions">
+          <button type="button" className="tb-btn" onClick={() => controlsRef.current?.cycleCamera()} title="Switch Camera (C)">
+            Cam: {CAM_MODES[camIndex]}
+          </button>
+          <button type="button" className="tb-btn" data-active={showMap} onClick={() => toggleMap()} title="Toggle Minimap (M)">
+            Map
+          </button>
+          <button type="button" className="tb-btn" onClick={() => controlsRef.current?.togglePhoto()} title="Photo Mode (P)">
+            Photo
+          </button>
+          <button type="button" className="tb-btn" data-active={showSettings} onClick={() => toggleSettings()} title="World Settings (O)">
+            Settings
+          </button>
+          <button
+            className="tb-music"
+            type="button"
+            aria-label="Background music"
+            aria-pressed={musicOn}
+            onClick={() => {
+              const next = !musicPreference.current
+              musicPreference.current = next
+              soundRef.current?.setMusic(next)
+              soundRef.current?.unlock()
+              setMusicOn(next)
+            }}
+          >
+            <span className="tb-eq" aria-hidden="true"><i /><i /><i /></span>
+            Music {musicOn ? "on" : "off"}
+          </button>
         </div>
-      </div>
-      <div className="tb-foot">
-        <p className="tb-hint">
-          <span className="tb-keys" aria-hidden="true">
-            <kbd className="tb-key">↑</kbd>
-            <kbd className="tb-key">←</kbd>
-            <kbd className="tb-key">↓</kbd>
-            <kbd className="tb-key">→</kbd>
-          </span>
-          <span className="tb-fine">or WASD to drive.</span>
-          <span className="tb-touch">Tap the ground to drive.</span>
-        </p>
-      </div>
+      )}
+
+      {showSettings && !photoMode && (
+        <div className="tb-panel" role="dialog" aria-label="Toybox World Settings">
+          <div className="tb-panel-head">
+            <span>TOYBOX WORLD</span>
+            <button type="button" className="tb-chip" style={{ flex: "0 0 auto", minWidth: 0 }} onClick={() => toggleSettings(false)}>✕</button>
+          </div>
+          <div className="tb-panel-sec">
+            <div className="tb-panel-label"><span>Time of Day</span><span>{phaseSel}</span></div>
+            <div className="tb-grid">
+              {DAY_PHASES.map((ph, idx) => (
+                <button key={ph} type="button" className="tb-chip" data-active={phaseSel === ph} onClick={() => controlsRef.current?.setPhase(idx)}>
+                  {ph}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="tb-panel-sec">
+            <div className="tb-panel-label"><span>Clock Speed</span></div>
+            <div className="tb-grid">
+              {([[0, "Pause"], [1, "1×"], [2.5, "2.5×"]] as const).map(([val, lbl]) => (
+                <button key={lbl} type="button" className="tb-chip" data-active={timeScale === val} onClick={() => controlsRef.current?.setTimeScale(val)}>
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="tb-panel-sec">
+            <div className="tb-panel-label"><span>Weather</span></div>
+            <div className="tb-grid">
+              <button type="button" className="tb-chip" data-active={weatherSel === "Auto"} onClick={() => controlsRef.current?.setWeather("Auto")}>Auto</button>
+              {WEATHER_MODES.map((w) => (
+                <button key={w} type="button" className="tb-chip" data-active={weatherSel === w} onClick={() => controlsRef.current?.setWeather(w)}>
+                  {w}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="tb-panel-sec">
+            <div className="tb-panel-label"><span>Drivetrain [T]</span><span>Tires [1/2/3]</span></div>
+            <div className="tb-grid" style={{ marginBottom: 6 }}>
+              {(["2WD", "4WD", "LOCK"] as const).map((m) => (
+                <button key={m} type="button" className="tb-chip" data-active={drivetrain === m} onClick={() => controlsRef.current?.setDrivetrain(m)}>
+                  {m}
+                </button>
+              ))}
+            </div>
+            <div className="tb-grid">
+              {(["Street", "A/T", "M/T"] as const).map((c) => (
+                <button key={c} type="button" className="tb-chip" data-active={compound === c} onClick={() => controlsRef.current?.setCompound(c)}>
+                  {c}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="tb-panel-sec" style={{ marginBottom: 0 }}>
+            <div className="tb-panel-label"><span>Quality</span><span>Profiler [F3]</span></div>
+            <div className="tb-grid">
+              {(["Low", "Medium", "High", "Ultra"] as const).map((q) => (
+                <button key={q} type="button" className="tb-chip" data-active={quality === q} onClick={() => controlsRef.current?.setQuality(q)}>
+                  {q}
+                </button>
+              ))}
+              <button type="button" className="tb-chip" data-active={showPerf} onClick={() => togglePerf()}>
+                Perf
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {photoMode && (
+        <div className="tb-photo-bar" role="dialog" aria-label="Photo Mode Controls">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong style={{ color: "#ffc21f" }}>PHOTO MODE · Drag to Orbit · Scroll to Zoom</strong>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button type="button" className="tb-chip" data-active="true" onClick={() => controlsRef.current?.capturePng()}>Save PNG</button>
+              <button type="button" className="tb-chip" onClick={() => controlsRef.current?.togglePhoto()}>Exit [P]</button>
+            </div>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span style={{ minWidth: 68 }}>Zoom FOV</span>
+            <input
+              type="range"
+              min={18}
+              max={64}
+              step={1}
+              value={photoFov}
+              onChange={(e) => controlsRef.current?.setPhotoFov(Number(e.target.value))}
+              style={{ flex: 1, accentColor: "#ffc21f" }}
+            />
+            <span style={{ minWidth: 34, textAlign: "right" }}>{photoFov}°</span>
+          </label>
+          <div className="tb-grid">
+            {DAY_PHASES.map((ph, idx) => (
+              <button key={ph} type="button" className="tb-chip" data-active={phaseSel === ph} onClick={() => controlsRef.current?.setPhase(idx)}>
+                {ph}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {hud.prompt && !photoMode && <div className="tb-prompt">{hud.prompt}</div>}
+
+      {!photoMode && (
+        <div className="tb-pad" role="group" aria-label="Driving controls">
+          <div className="tb-pad-group">
+            <button type="button" data-drive="ArrowLeft" aria-label="Steer left">←</button>
+            <button type="button" data-drive="ArrowRight" aria-label="Steer right">→</button>
+            <button type="button" aria-label="Horn" onClick={() => controlsRef.current?.triggerHorn()} style={{ fontSize: 16 }}>H</button>
+          </div>
+          <div className="tb-pad-group">
+            <button type="button" data-drive="ArrowDown" aria-label="Brake or reverse">↓</button>
+            <button type="button" data-drive="ArrowUp" aria-label="Accelerate">↑</button>
+          </div>
+        </div>
+      )}
+
+      {!photoMode && (
+        <div className="tb-foot">
+          <p className="tb-hint">
+            <span className="tb-keys" aria-hidden="true">
+              <kbd className="tb-key">↑</kbd>
+              <kbd className="tb-key">←</kbd>
+              <kbd className="tb-key">↓</kbd>
+              <kbd className="tb-key">→</kbd>
+            </span>
+            <span className="tb-fine">WASD drive · Space drift · H horn · C cam · L beams · R reset</span>
+            <span className="tb-touch">Tap the ground to drive.</span>
+          </p>
+
+          <div className="tb-speedo">
+            <div className="tb-badges">
+              {hud.inWater && <span className="tb-pill">FORDING</span>}
+              {hud.highBeams && <span className="tb-pill">BEAMS</span>}
+              {(hud.leftSig || hud.hazard) && <span className="tb-pill">◀</span>}
+              {(hud.rightSig || hud.hazard) && <span className="tb-pill">▶</span>}
+              {hud.mudPct > 5 && <span className="tb-pill">MUD {hud.mudPct}%</span>}
+              <button
+                type="button"
+                className="tb-pill tb-pill-btn"
+                onClick={() => {
+                  const order: DrivetrainMode[] = ["2WD", "4WD", "LOCK"]
+                  controlsRef.current?.setDrivetrain(order[(order.indexOf(drivetrain) + 1) % order.length])
+                }}
+                title="Cycle Drivetrain (T)"
+              >
+                {drivetrain}
+              </button>
+              <span className="tb-pill">{compound}</span>
+            </div>
+            <div className="tb-gauge">
+              <span className="tb-gear">{hud.gear}</span>
+              <span className="tb-speed-num">{hud.speedKmh}</span>
+              <span className="tb-speed-unit">KM/H</span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

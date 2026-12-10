@@ -1,6 +1,9 @@
 import * as THREE from "three"
 
-export type Weather = "Clear" | "Rain" | "Snow"
+export type Weather = "Clear" | "Rain" | "Snow" | "Fog" | "Storm"
+export type DayPhase = "Morning" | "Daytime" | "Evening" | "Night"
+export const DAY_PHASES: readonly DayPhase[] = ["Morning", "Daytime", "Evening", "Night"]
+export const WEATHER_MODES: readonly Weather[] = ["Clear", "Rain", "Snow", "Fog", "Storm"]
 const PHASE_SECONDS = 32
 const phases = [
   { name: "Morning", sky: "#f4b49b", sun: "#ffd6a8", ambient: "#c4b1ff", power: 2.7, fill: 1.25, dir: [-0.6, 0.9, 0.7], lamps: 0.08 },
@@ -14,17 +17,41 @@ export function createClimate(random = Math.random) {
   const duration = () => 20 + random() * 25
   const remaining: Weather[] = ["Rain", "Snow"]
   const state = {
-    seconds: 0, weather: "Clear" as Weather, remaining: duration(), rain: 0, snow: 0,
-    get phase() { return phases[Math.floor(this.seconds / PHASE_SECONDS)].name },
-    get grip() { return 1 - this.rain * 0.26 - this.snow * 0.49 },
+    seconds: 0,
+    weather: "Clear" as Weather,
+    remaining: duration(),
+    rain: 0,
+    snow: 0,
+    fog: 0,
+    storm: 0,
+    autoWeather: true,
+    timeScale: 1,
+    get phase() { return phases[Math.floor(this.seconds / PHASE_SECONDS)].name as DayPhase },
+    get grip() { return Math.max(0.45, 1 - this.rain * 0.26 - this.snow * 0.49 - this.storm * 0.08) },
+    setPhase(index: number) {
+      const i = ((Math.floor(index) % phases.length) + phases.length) % phases.length
+      this.seconds = i * PHASE_SECONDS + 1
+    },
+    setWeather(next: Weather, lockAuto = true) {
+      this.weather = next
+      this.remaining = duration()
+      if (lockAuto) this.autoWeather = false
+    },
     advance(dt: number) {
-      this.seconds = (this.seconds + dt) % (PHASE_SECONDS * phases.length)
+      this.seconds = (this.seconds + dt * this.timeScale) % (PHASE_SECONDS * phases.length)
       while (dt > 0) {
-        const step = Math.min(dt, this.remaining)
+        const step = this.autoWeather ? Math.min(dt, this.remaining) : dt
         const blend = 1 - Math.exp(-step / 2.2)
-        this.rain += (Number(this.weather === "Rain") - this.rain) * blend
-        this.snow += (Number(this.weather === "Snow") - this.snow) * blend
+        const targetRain = Number(this.weather === "Rain" || this.weather === "Storm")
+        const targetSnow = Number(this.weather === "Snow")
+        const targetFog = Number(this.weather === "Fog")
+        const targetStorm = Number(this.weather === "Storm")
+        this.rain += (targetRain - this.rain) * blend
+        this.snow += (targetSnow - this.snow) * blend
+        this.fog += (targetFog - this.fog) * blend
+        this.storm += (targetStorm - this.storm) * blend
         dt -= step
+        if (!this.autoWeather) break
         this.remaining -= step
         if (this.remaining > 0) break
         if (!remaining.length) remaining.push("Clear", "Rain", "Snow")
@@ -83,52 +110,138 @@ type Lighting = {
   car: THREE.Group
   pavers: THREE.MeshStandardMaterial
   asphalt: THREE.MeshStandardMaterial
+  cobble?: THREE.MeshStandardMaterial
   grass: THREE.MeshStandardMaterial
 }
 
-export function createAtmosphere(scene: THREE.Scene, lights: Lighting, random: () => number) {
-  const rain = precipitation(scene, 690, false, random)
-  const snow = precipitation(scene, 820, true, random)
+export function createAtmosphere(scene: THREE.Scene, lights: Lighting, random: () => number, onThunder?: () => void) {
+  const rain = precipitation(scene, 460, false, random)
+  const snow = precipitation(scene, 520, true, random)
+  // Soft pastel twilight starfield visible during night
+  const starCount = 240
+  const starPos = new Float32Array(starCount * 3)
+  for (let i = 0; i < starCount; i++) {
+    const theta = random() * Math.PI * 2
+    const phi = 0.25 + random() * 1.15
+    const r = 135
+    starPos[i * 3] = Math.cos(theta) * Math.cos(phi) * r
+    starPos[i * 3 + 1] = Math.sin(phi) * r
+    starPos[i * 3 + 2] = Math.sin(theta) * Math.cos(phi) * r
+  }
+  const starGeo = new THREE.BufferGeometry()
+  starGeo.setAttribute("position", new THREE.BufferAttribute(starPos, 3))
+  const starMat = new THREE.PointsMaterial({ color: "#fff7df", size: 0.75, transparent: true, opacity: 0, depthWrite: false, fog: false })
+  const stars = new THREE.Points(starGeo, starMat)
+  stars.frustumCulled = false
+  scene.add(stars)
+
   const headlights = new THREE.SpotLight("#ffe5b3", 0, 15, 0.49, 0.65, 1.35)
   headlights.position.set(0, 0.59, 0.85)
   headlights.target.position.set(0, 0.03, 7)
   lights.car.add(headlights, headlights.target)
-  const overcast = new THREE.Color("#8091a4"), pale = new THREE.Color("#dce5ef")
+  const overcast = new THREE.Color("#8091a4"), pale = new THREE.Color("#dce5ef"), fogMist = new THREE.Color("#cfdbe0"), stormSky = new THREE.Color("#3b4963")
   const chalk = new THREE.Color("#eee7df"), clearPavers = lights.pavers.color.clone(), clearRoad = lights.asphalt.color.clone()
+  const clearCobble = lights.cobble?.color.clone()
   const snowCover = { value: 0 }
-  lights.grass.onBeforeCompile = shader => {
+  const rainWet = { value: 0 }
+  // Unified 4K terrain shader: world-space slope-aware granite cliff strata, micro-dappled meadow depth, wet rain darkening & sparkling snow!
+  lights.grass.onBeforeCompile = (shader) => {
     shader.uniforms.uSnowCover = snowCover
-    shader.fragmentShader = "uniform float uSnowCover;\n" + shader.fragmentShader.replace("#include <color_fragment>",
-      "#include <color_fragment>\n diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.80, 0.85, 0.9), uSnowCover);")
+    shader.uniforms.uRainWet = rainWet
+    shader.vertexShader =
+      "varying vec3 vTerrWorld; varying vec3 vTerrNorm;\n" +
+      shader.vertexShader.replace(
+        "#include <begin_vertex>",
+        `#include <begin_vertex>
+       vTerrWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+       vTerrNorm = normalize(mat3(modelMatrix) * normal);`,
+      )
+    shader.fragmentShader =
+      "uniform float uSnowCover; uniform float uRainWet; varying vec3 vTerrWorld; varying vec3 vTerrNorm;\n" +
+      shader.fragmentShader.replace(
+        "#include <color_fragment>",
+        `#include <color_fragment>
+       // World-space stratified alpine cliff rock on steep slopes (eliminates UV stretch on canyon & mountain walls!)
+       float slope = 1.0 - clamp(vTerrNorm.y, 0.0, 1.0);
+       float cliffMask = smoothstep(0.11, 0.34, slope);
+       float strata = 0.5 + 0.32 * sin(vTerrWorld.y * 2.6 + sin(vTerrWorld.x * 0.35 + vTerrWorld.z * 0.35) * 1.4)
+                    + 0.18 * cos((vTerrWorld.x - vTerrWorld.z) * 1.15);
+       vec3 cliffCol = mix(vec3(0.42, 0.41, 0.45), vec3(0.62, 0.59, 0.55), strata);
+       diffuseColor.rgb = mix(diffuseColor.rgb, cliffCol, cliffMask * 0.85);
+       // Subtle high-frequency meadow botanical micro-contrast for crisp 4K-like depth
+       float micro = 0.96 + 0.04 * sin(vTerrWorld.x * 3.8 + sin(vTerrWorld.z * 3.1)) * cos(vTerrWorld.z * 4.2);
+       diffuseColor.rgb *= micro * (1.0 - uRainWet * 0.22);
+       // Alpine summit frost + weather snow cover with fine sunlit sparkle
+       float summitFrost = smoothstep(11.5, 16.5, vTerrWorld.y) * (1.0 - cliffMask * 0.55);
+       float snowAmt = clamp(max(uSnowCover, summitFrost * 0.85), 0.0, 0.92);
+       float glint = smoothstep(0.92, 1.0, sin(vTerrWorld.x * 19.0) * cos(vTerrWorld.z * 21.0 + vTerrWorld.y * 13.0)) * snowAmt;
+       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.88, 0.93), snowAmt) + vec3(0.14) * glint;`,
+      )
   }
-  let time = 0
-  return (state: ReturnType<typeof createClimate>, dt: number, reduced: boolean, cameraDistance: number) => {
+  let time = 0, lightning = 0, nextBolt = 6, thunderDelay = 0
+  return (state: ReturnType<typeof createClimate>, dt: number, reduced: boolean, cameraDistance: number, highBeams = false) => {
     time += dt
     const clock = state.seconds / PHASE_SECONDS
     const phase = Math.floor(clock), blend = THREE.MathUtils.smoothstep(clock % 1, 0.55, 1)
     const a = phases[phase], b = phases[(phase + 1) % phases.length]
     const { sun, hemisphere, sunDirection, lanterns, pavers, asphalt, car } = lights
-    const clouds = state.rain * 0.68 + state.snow * 0.52
+    const clouds = Math.min(1, state.rain * 0.68 + state.snow * 0.52 + state.fog * 0.45 + state.storm * 0.35)
     const lamps = THREE.MathUtils.lerp(a.lamps, b.lamps, blend)
+    // Storm lightning & speed-of-sound delayed thunder
+    if (state.storm > 0.35 && !reduced && dt > 0) {
+      nextBolt -= dt
+      if (nextBolt <= 0) {
+        lightning = 1
+        nextBolt = 5 + random() * 7
+        thunderDelay = 0.65 + random() * 1.4
+      }
+      if (thunderDelay > 0) {
+        thunderDelay -= dt
+        if (thunderDelay <= 0) onThunder?.()
+      }
+    }
+    lightning *= Math.exp(-dt * 7.5)
+
     const sky = scene.background as THREE.Color, fog = scene.fog as THREE.Fog
     sky.copy(a.sky).lerp(b.sky, blend).lerp(overcast, clouds * (1 - 0.55 * lamps))
+      .lerp(fogMist, state.fog * 0.55)
+      .lerp(stormSky, state.storm * 0.48)
+    if (lightning > 0.05) sky.lerp(pale, lightning * 0.72)
     fog.color.copy(sky)
-    fog.near = cameraDistance * (1.2 - clouds * 0.35)
-    fog.far = cameraDistance * (3.4 - clouds * 1.3) + 22
+    fog.near = cameraDistance * (1.2 - clouds * 0.35 - state.fog * 0.62)
+    fog.far = cameraDistance * (3.4 - clouds * 1.3 - state.fog * 1.45) + 22
     sunDirection.copy(a.dir).lerp(b.dir, blend).normalize()
-    sun.color.copy(a.sun).lerp(b.sun, blend).lerp(pale, clouds)
-    sun.intensity = THREE.MathUtils.lerp(a.power, b.power, blend) * (1 - 0.57 * clouds)
+    sun.color.copy(a.sun).lerp(b.sun, blend).lerp(pale, Math.min(1, clouds + lightning * 0.8))
+    sun.intensity = THREE.MathUtils.lerp(a.power, b.power, blend) * (1 - 0.57 * clouds) + lightning * 2.6
     hemisphere.color.copy(a.ambient).lerp(b.ambient, blend).lerp(pale, clouds * 0.65)
-    hemisphere.intensity = THREE.MathUtils.lerp(a.fill, b.fill, blend)
-    for (const light of lanterns) light.intensity = 3 + 19 * lamps + 4 * clouds
-    headlights.intensity = 27 * lamps + 10 * clouds
+    hemisphere.intensity = THREE.MathUtils.lerp(a.fill, b.fill, blend) + lightning * 0.9
+    stars.position.set(car.position.x, 0, car.position.z)
+    starMat.opacity = Math.max(0, (lamps - 0.35) * 1.35 * (1 - clouds * 0.85))
+    stars.visible = starMat.opacity > 0.02
+
+    const nearYard = Math.abs(car.position.x) < 38 && Math.abs(car.position.z) < 34
+    const lanternPower = 3 + 19 * lamps + 4 * clouds
+    for (const light of lanterns) {
+      light.intensity = lanternPower
+      light.visible = nearYard && lanternPower > 0.25
+    }
+    headlights.intensity = (27 * lamps + 10 * clouds) * (highBeams ? 1.85 : 1) + (highBeams ? 18 : 0)
+    headlights.visible = headlights.intensity > 0.1
+    headlights.distance = highBeams ? 28 : 15
+    headlights.angle = highBeams ? 0.62 : 0.49
     pavers.color.copy(clearPavers).multiplyScalar(1 - state.rain * 0.29).lerp(chalk, state.snow * 0.7)
     asphalt.color.copy(clearRoad).multiplyScalar(1 - state.rain * 0.36).lerp(chalk, state.snow * 0.57)
     pavers.roughness = 0.95 - 0.57 * state.rain
-    asphalt.roughness = 0.91 - 0.64 * state.rain
+    asphalt.roughness = 0.88 - 0.62 * state.rain
+    if (lights.cobble && clearCobble) {
+      lights.cobble.color.copy(clearCobble).multiplyScalar(1 - state.rain * 0.28).lerp(chalk, state.snow * 0.62)
+      lights.cobble.roughness = 0.88 - 0.55 * state.rain
+    }
+    lights.grass.roughness = 0.92 - 0.32 * state.rain
     snowCover.value = state.snow * 0.85
-    rain(time, reduced ? 0 : state.rain, car.position.x, car.position.y, car.position.z)
+    rainWet.value = Math.min(1, state.rain + state.storm * 0.35)
+    rain(time, reduced ? 0 : Math.min(1, state.rain + state.storm * 0.35), car.position.x, car.position.y, car.position.z)
     snow(time, reduced ? 0 : state.snow, car.position.x, car.position.y, car.position.z)
-    return Math.min(1, lamps + 0.2 * clouds)
+    return Math.min(1, lamps + 0.2 * clouds + state.fog * 0.25)
   }
 }
