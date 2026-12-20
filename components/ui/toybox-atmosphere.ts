@@ -114,6 +114,115 @@ type Lighting = {
   grass: THREE.MeshStandardMaterial
 }
 
+/** A wrapping field of cloud banks. Each bank shares one moving center across its billows. */
+function createClouds(scene: THREE.Scene, lights: Lighting, random: () => number) {
+  const rows = 8, span = 320, billows = 8
+  const geometry = new THREE.InstancedBufferGeometry()
+  const sphere = new THREE.SphereGeometry(1, 12, 8)
+  geometry.setIndex(sphere.index)
+  geometry.setAttribute("position", sphere.attributes.position)
+  const centers = new THREE.InstancedBufferAttribute(new Float32Array(rows * rows * 4), 4, false, billows)
+  geometry.setAttribute("centerSize", centers.setUsage(THREE.DynamicDrawUsage))
+  const shapes: number[] = []
+  const banks = Array.from({ length: rows * rows }, (_, i) => {
+    const x = (i % rows + random() * 0.8) * span / rows
+    const z = (Math.floor(i / rows) + random() * 0.8) * span / rows
+    const angle = random() * Math.PI
+    const c = Math.cos(angle), s = Math.sin(angle)
+    shapes.push(0, 0.42, 0, 1.05) // crown
+    for (let j = 0; j < billows - 1; j++) {
+      const a = (j + random() * 0.4) * Math.PI * 2 / (billows - 1)
+      const dx = Math.cos(a) * 1.38, dz = Math.sin(a) * 0.78
+      const r = 0.45 + random() * 0.55
+      shapes.push(c * dx - s * dz, r * 0.72 - 0.53, s * dx + c * dz, r)
+    }
+    return { x, z, height: 16 + random() * 13, size: 5 + random() * 6, density: random() }
+  })
+  geometry.setAttribute("billow", new THREE.InstancedBufferAttribute(new Float32Array(shapes), 4))
+
+  const top = new THREE.Color(), base = new THREE.Color()
+  const uniforms = {
+    sky: { value: scene.background }, sunDir: { value: lights.sunDirection },
+    highlight: { value: top }, shade: { value: base }, thickness: { value: 1 },
+  }
+  const material = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: `
+      attribute vec4 centerSize, billow;
+      uniform vec3 sky, sunDir, highlight, shade;
+      uniform float thickness;
+      varying vec3 vColor;
+      void main() {
+        vec3 local = billow.xyz + position * billow.w;
+        // Broaden low storm clouds without letting their bases cross the horizon.
+        float height = min(centerSize.w * thickness, centerSize.y * 0.62);
+        vec3 p = centerSize.xyz + local * vec3(centerSize.w, height, centerSize.w);
+        float light = clamp(0.49 + local.y * 0.32 + dot(position, sunDir) * 0.32, 0.0, 1.0);
+        float haze = smoothstep(65.0, 160.0, length(centerSize.xz));
+        vColor = mix(mix(shade, highlight, light), sky, haze);
+        // Keep the sky behind terrain at any camera zoom, preserving depth between billows.
+        vec3 view = mat3(viewMatrix) * p;
+        gl_Position = projectionMatrix * vec4(view, 1.0);
+        gl_Position.z = gl_Position.w * (0.999 + length(p) * 0.000004);
+      }`,
+    fragmentShader: `
+      varying vec3 vColor;
+      void main() {
+        gl_FragColor = vec4(vColor, 1.0);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true,
+  })
+  const mesh = new THREE.Mesh(geometry, material)
+  mesh.name = "Clouds"
+  mesh.frustumCulled = false
+  mesh.renderOrder = -1 // after stars, before rain and snow
+  // Skip all billows when even the top of the overhead view points at the ground.
+  const topRay = new THREE.Vector3()
+  mesh.onBeforeRender = (_, __, camera) => {
+    topRay.set(0, 1, 0).applyMatrix4(camera.projectionMatrixInverse).transformDirection(camera.matrixWorld)
+    geometry.instanceCount = topRay.y > 0 ? banks.length * billows : 0
+  }
+  scene.add(mesh)
+
+  const white = new THREE.Color("#fffdf4"), silver = new THREE.Color("#c5c6de")
+  const rainTop = new THREE.Color("#a1afc6"), rainBase = new THREE.Color("#4e5c79")
+  const stormTop = new THREE.Color("#7887ac"), stormBase = new THREE.Color("#273250")
+  const mist = new THREE.Color("#e1e9ed"), moonlight = new THREE.Color("#7182b5")
+  let wind = 0
+  return (state: ReturnType<typeof createClimate>, dt: number, night: number, lightning: number) => {
+    const { rain, snow, fog, storm } = state
+    const { sun, car, sunDirection } = lights
+    const cover = rain * 0.8 + snow * 0.7 + fog * 0.6 + storm * 0.2
+    wind += dt * (0.85 + rain * 1.4 + storm * 2.6 - snow * 0.35 - fog * 0.62)
+    uniforms.thickness.value = 0.74 - snow * 0.27 - fog * 0.55 + storm * 0.17
+    const sky = scene.background as THREE.Color
+    top.copy(white).lerp(sun.color, 0.26).lerp(moonlight, night ** 2).lerp(rainTop, rain).lerp(stormTop, storm)
+    base.copy(silver).lerp(sky, 0.22).lerp(mist, snow * 0.5).lerp(rainBase, rain).lerp(stormBase, storm)
+    top.multiplyScalar(1 - night * rain * 0.68).lerp(mist, fog).lerp(sky, fog * 0.32).lerp(white, lightning)
+    base.multiplyScalar(1 - night * 0.9).lerp(sky, night * 0.34 + fog * 0.55).lerp(mist, fog * 0.44).lerp(silver, lightning)
+
+    // Scale down parallax so the sky moves more slowly than nearby scenery.
+    const wrap = THREE.MathUtils.euclideanModulo
+    let shadow = 0
+    for (let i = 0; i < banks.length; i++) {
+      const b = banks[i]
+      const x = wrap(b.x + wind - car.position.x * 0.32, span) - span / 2
+      const z = wrap(b.z + wind * 0.28 - car.position.z * 0.32, span) - span / 2
+      const y = b.height * (1 - cover * 0.14 - fog * 0.32)
+      const size = b.size * (0.4 + b.density * 0.51 + cover * 0.94)
+      const fade = 1 - THREE.MathUtils.smoothstep(x * x + z * z, 140 ** 2, (span / 2) ** 2)
+      centers.setXYZW(i, x, y, z, size * fade)
+      // Soften the direct light as a bank crosses the sun over the driving area.
+      const dx = x - y * sunDirection.x / sunDirection.y
+      const dz = z - y * sunDirection.z / sunDirection.y
+      shadow = Math.max(shadow, 1 - THREE.MathUtils.smoothstep(dx * dx + dz * dz, 0, 6 * size * size))
+    }
+    centers.needsUpdate = true
+    sun.intensity *= 1 - 0.23 * shadow * (1 - cover) * (1 - night)
+  }
+}
+
 export function createAtmosphere(scene: THREE.Scene, lights: Lighting, random: () => number, onThunder?: () => void) {
   const rain = precipitation(scene, 460, false, random)
   const snow = precipitation(scene, 520, true, random)
@@ -133,7 +242,9 @@ export function createAtmosphere(scene: THREE.Scene, lights: Lighting, random: (
   const starMat = new THREE.PointsMaterial({ color: "#fff7df", size: 0.75, transparent: true, opacity: 0, depthWrite: false, fog: false })
   const stars = new THREE.Points(starGeo, starMat)
   stars.frustumCulled = false
+  stars.renderOrder = -2
   scene.add(stars)
+  const updateClouds = createClouds(scene, lights, random)
 
   const headlights = new THREE.SpotLight("#ffe5b3", 0, 15, 0.49, 0.65, 1.35)
   headlights.position.set(0, 0.59, 0.85)
@@ -213,6 +324,7 @@ export function createAtmosphere(scene: THREE.Scene, lights: Lighting, random: (
     sunDirection.copy(a.dir).lerp(b.dir, blend).normalize()
     sun.color.copy(a.sun).lerp(b.sun, blend).lerp(pale, Math.min(1, clouds + lightning * 0.8))
     sun.intensity = THREE.MathUtils.lerp(a.power, b.power, blend) * (1 - 0.57 * clouds) + lightning * 2.6
+    updateClouds(state, reduced ? 0 : dt, lamps, lightning)
     hemisphere.color.copy(a.ambient).lerp(b.ambient, blend).lerp(pale, clouds * 0.65)
     hemisphere.intensity = THREE.MathUtils.lerp(a.fill, b.fill, blend) + lightning * 0.9
     stars.position.set(car.position.x, 0, car.position.z)

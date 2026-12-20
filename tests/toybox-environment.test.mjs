@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import * as THREE from "three"
-import { createClimate } from "../components/ui/toybox-atmosphere.ts"
+import { createAtmosphere, createClimate } from "../components/ui/toybox-atmosphere.ts"
 import { createLandscape, crossingWaypoints, driveHeight, nearestRoad, nearestRiver, roadTarget, terrainHeight, waterDepth, waterLevel } from "../components/ui/toybox-landscape.ts"
 
 import { createCountryside, TILE_SIZE } from "../components/ui/toybox-countryside.ts"
@@ -33,6 +33,44 @@ test("weather visits all three conditions, varies its duration and eases tractio
   }
   assert.ok(durations.size > 1)
   for (let i = 0; i < visits.length; i += 3) assert.equal(new Set(visits.slice(i, i + 3)).size, 3)
+})
+
+test("clouds follow weather transitions, daylight and the reduced motion setting", () => {
+  const scene = new THREE.Scene()
+  scene.background = new THREE.Color()
+  scene.fog = new THREE.Fog(0xffffff)
+  const climate = createClimate(() => 0.5)
+  climate.setPhase(1)
+  climate.timeScale = 0
+  const update = createAtmosphere(scene, {
+    sun: new THREE.DirectionalLight(), sunDirection: new THREE.Vector3(),
+    hemisphere: new THREE.HemisphereLight(), car: new THREE.Group(), lanterns: [],
+    grass: new THREE.MeshStandardMaterial(), pavers: new THREE.MeshStandardMaterial(),
+    asphalt: new THREE.MeshStandardMaterial(),
+  }, () => 0.5)
+  const clouds = scene.getObjectByName("Clouds")
+  const centers = clouds.geometry.getAttribute("centerSize")
+  const { shade, thickness } = clouds.material.uniforms
+  const sample = (weather, seconds = 24) => {
+    climate.setWeather(weather)
+    climate.advance(seconds)
+    update(climate, seconds, true, 18)
+    // Pick a bank near the middle of the field, away from the horizon fade.
+    const i = Math.floor(centers.count / 2 + Math.sqrt(centers.count) / 2)
+    return { x: centers.getX(i), y: centers.getY(i), size: centers.getW(i), shade: shade.value.r, thickness: thickness.value }
+  }
+  const clear = sample("Clear"), transition = sample("Rain", 1), rain = sample("Rain")
+  const storm = sample("Storm"), snow = sample("Snow"), fog = sample("Fog")
+  assert.ok(clear.size > 0 && clear.size < transition.size && transition.size < rain.size)
+  assert.ok(storm.size > rain.size && storm.shade < rain.shade && rain.shade < clear.shade)
+  assert.ok(snow.shade > rain.shade && snow.size > clear.size)
+  assert.ok(fog.y < clear.y && fog.thickness < snow.thickness)
+  assert.equal(clear.x, fog.x, "wind should pause with reduced motion")
+  climate.setPhase(3)
+  const night = sample("Clear")
+  assert.ok(night.shade < clear.shade)
+  update(climate, 1, false, 18)
+  assert.ok(sample("Clear", 0).x > night.x, "clouds drift when motion is enabled")
 })
 
 test("the river has dry crossings aligned with both bridges and a submerged bed elsewhere", () => {
